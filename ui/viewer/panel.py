@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import io
 import gc
+from contextlib import contextmanager
 from collections import OrderedDict
 import numpy as np
 import pydicom
@@ -134,6 +135,19 @@ class DicomViewerPanel(QWidget):
             self._mpr_did_maximize_window = False
             if app_win.isMaximized():
                 app_win.showNormal()
+
+    @contextmanager
+    def _suspended_window_updates(self):
+        """Suppress intermediate repaints during viewport and window state transitions."""
+        host_win = getattr(self, "parent_app", None) or self
+        prev_enabled = host_win.updatesEnabled()
+        host_win.setUpdatesEnabled(False)
+        try:
+            yield host_win
+        finally:
+            host_win.setUpdatesEnabled(prev_enabled)
+            if prev_enabled:
+                host_win.update()
 
     def setup_ui(self) -> None:
         root_layout = QHBoxLayout(self)
@@ -1895,15 +1909,18 @@ class DicomViewerPanel(QWidget):
         self._last_mpr_orig_xy = None
         self._last_mpr_der_xy = None
         self.mpr_active = False
-        self._apply_mpr_window_maximize(False)
-        if hasattr(self, "btn_mpr"):
-            self.btn_mpr.setChecked(False)
-        if hasattr(self, "mpr_container"):
-            self.mpr_container.clear_volume()
-            self.mpr_container.hide()
-        if hasattr(self, "mpr_container_derived"):
-            self.mpr_container_derived.clear_volume()
-            self.mpr_container_derived.hide()
+        with self._suspended_window_updates() as host_win:
+            if hasattr(self, "btn_mpr"):
+                self.btn_mpr.setChecked(False)
+            if hasattr(self, "mpr_container"):
+                self.mpr_container.clear_volume()
+                self.mpr_container.hide()
+            if hasattr(self, "mpr_container_derived"):
+                self.mpr_container_derived.clear_volume()
+                self.mpr_container_derived.hide()
+            self._apply_mpr_window_maximize(False)
+            if host_win.layout() is not None:
+                host_win.layout().activate()
 
         self.derived_files = []
         self.all_derived_series = {}
@@ -2434,24 +2451,21 @@ class DicomViewerPanel(QWidget):
 
     def toggle_mpr(self) -> None:
         self.mpr_active = self.btn_mpr.isChecked()
-        if self.mpr_active:
-            ok = self._ensure_mpr_volumes()
-            if not ok:
-                self.mpr_active = False
-                self.btn_mpr.setChecked(False)
-                self._update_viewports_visibility()
-                self.update_buttons_style()
-                return
-            self.viewer.hide()
-            self.viewer_derived.hide()
-            self._apply_mpr_window_maximize(True)
+        if self.mpr_active and not self._ensure_mpr_volumes():
+            self.mpr_active = False
+            self.btn_mpr.setChecked(False)
             self._update_viewports_visibility()
-        else:
+            self.update_buttons_style()
+            return
+
+        with self._suspended_window_updates() as host_win:
             self._update_viewports_visibility()
-            if self.current_index >= 0:
+            if not self.mpr_active and self.current_index >= 0:
                 self.set_current_slice(self.current_index)
-            self._apply_mpr_window_maximize(False)
-        self.update_buttons_style()
+            self.update_buttons_style()
+            self._apply_mpr_window_maximize(self.mpr_active)
+            if host_win.layout() is not None:
+                host_win.layout().activate()
 
     def _ensure_mpr_volumes(self) -> bool:
         need_orig = (self.mpr_vol_orig is None and bool(self.sorted_files))
