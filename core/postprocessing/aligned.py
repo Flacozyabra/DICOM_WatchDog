@@ -243,6 +243,47 @@ def compute_world_cursor_mm(
     return origin_mm + rot_matrix @ s_mm
 
 
+ALIGN_DESC_PREFIX = "DWD_ALIGN:"
+
+
+def format_align_description(
+    rot_x: float,
+    rot_y: float,
+    rot_z: float,
+    origin_mm: np.ndarray | list[float] | tuple[float, float, float],
+) -> str:
+    """Encode rigid alignment angles (deg) and origin offset (mm) for DICOM DerivationDescription."""
+    return (
+        f"{ALIGN_DESC_PREFIX}"
+        f"{float(rot_x):.6f},{float(rot_y):.6f},{float(rot_z):.6f},"
+        f"{float(origin_mm[0]):.6f},{float(origin_mm[1]):.6f},{float(origin_mm[2]):.6f}"
+    )
+
+
+def parse_align_transform_from_dicom(slice_path: str) -> tuple[np.ndarray, np.ndarray] | None:
+    """Read (R_align, origin_align_mm) from a DICOM slice's DerivationDescription if present."""
+    if not slice_path:
+        return None
+    try:
+        ds = read_dicom_dataset(
+            slice_path,
+            stop_before_pixels=True,
+            specific_tags=["DerivationDescription"],
+        )
+        desc = str(getattr(ds, "DerivationDescription", "") or "")
+        idx = desc.find(ALIGN_DESC_PREFIX)
+        if idx < 0:
+            return None
+        payload = desc[idx + len(ALIGN_DESC_PREFIX):].strip().split()[0]
+        parts = [float(x) for x in payload.split(",")]
+        if len(parts) < 6:
+            return None
+        rx, ry, rz, ox, oy, oz = parts[:6]
+        return compute_rotation_matrix_deg(rx, ry, rz), np.array([ox, oy, oz], dtype=np.float64)
+    except Exception:
+        return None
+
+
 def validate_aligned_export_geometry(
     slice_paths: list[str],
     vol: np.ndarray | None = None
@@ -639,6 +680,7 @@ def export_aligned_volume_slices(
 
         ds.SeriesInstanceUID = new_series_uid
         ds.FrameOfReferenceUID = new_for_uid
+        ds.DerivationDescription = format_align_description(rot_x, rot_y, rot_z, origin_arr)
         new_sop_uid = generate_uid()
         ds.SOPInstanceUID = new_sop_uid
         if hasattr(ds, "file_meta") and ds.file_meta is not None:
@@ -675,5 +717,7 @@ def export_aligned_volume_slices(
         "series_uid": new_series_uid,
         "frame_of_reference_uid": new_for_uid,
         "series_desc": final_series_desc,
+        "align_angles": (float(rot_x), float(rot_y), float(rot_z)),
+        "align_origin_mm": [float(origin_arr[0]), float(origin_arr[1]), float(origin_arr[2])],
     }
 

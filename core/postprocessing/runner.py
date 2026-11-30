@@ -444,7 +444,8 @@ class PostprocessingRunner(QThread):
             "output_dir": self.output_dir,
             "aligned": True,
             "initial_cursor": float_cur,
-            "align_angles": (det["rot_x"], det["rot_y"], det["rot_z"]),
+            "align_angles": exp_res.get("align_angles", (det["rot_x"], det["rot_y"], det["rot_z"])),
+            "align_origin_mm": exp_res.get("align_origin_mm", origin_mm.tolist()),
         })
 
     def run(self) -> None:
