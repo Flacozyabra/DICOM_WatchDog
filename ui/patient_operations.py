@@ -252,6 +252,40 @@ class PatientOperationsManager:
         setattr(self.mw, op_key, worker)
         worker.start()
 
+    @staticmethod
+    def _build_target_entry(cache, patient_id, patient_name, row=None):
+        cache_entry = (cache.get(patient_id, {}) if cache else {}) or {}
+        is_child = bool(patient_name and str(patient_name).startswith("  ↳"))
+        is_derived = bool(cache_entry.get('is_derived') or "[DERIVED" in str(patient_id))
+        is_derived_only = bool(cache_entry.get('derived_only', False))
+        is_derived_child = bool(is_derived and (not is_derived_only or is_child))
+        folder_name = cache_entry.get('folder_name') or str(patient_id).split(" [DERIVED")[0]
+        norm_folder = str(folder_name).replace('\\', '/')
+        parent_folder = norm_folder.split('/')[0] if '/' in norm_folder else norm_folder
+        target = {
+            'patient_id': patient_id,
+            'patient_name': patient_name,
+            'is_child': is_child,
+            'is_derived': is_derived,
+            'derived_only': is_derived_only,
+            'is_derived_child': is_derived_child,
+            'folder_name': folder_name,
+            'parent_folder': parent_folder,
+        }
+        if row is not None:
+            target['row'] = row
+        return target
+
+    def _filter_derived_delete_targets(self, targets, is_archive: bool):
+        """Protect derived child rows from removing the parent study folder."""
+        if any(t.get('is_derived_child') for t in targets):
+            derived_children = [t for t in targets if t.get('is_derived_child')]
+            if len(derived_children) == len(targets) and len(targets) == 1:
+                self.delete_derived_series_action(targets[0]['patient_id'], is_archive=is_archive)
+                return None
+            targets = [t for t in targets if not t.get('is_derived_child')]
+        return targets
+
     def get_selected_targets(self, table, cache, is_archive=False):
         """Extract unique target studies/patients from selected rows in the table."""
         selected_ranges = table.selectedRanges()
@@ -269,24 +303,7 @@ class PatientOperationsManager:
             if not patient_id:
                 continue
             patient_name = name_item.text() if name_item else ""
-            is_child = bool(patient_name and patient_name.startswith("  ↳"))
-            is_derived = bool((cache and cache.get(patient_id, {}).get('is_derived')) or "[DERIVED" in str(patient_id))
-            folder_name = patient_id
-            if cache and patient_id in cache:
-                folder_name = cache[patient_id].get('folder_name', folder_name)
-
-            norm_folder = str(folder_name).replace('\\', '/')
-            parent_folder = norm_folder.split('/')[0] if '/' in norm_folder else norm_folder
-
-            raw_targets.append({
-                'patient_id': patient_id,
-                'patient_name': patient_name,
-                'is_child': is_child,
-                'is_derived': is_derived,
-                'folder_name': folder_name,
-                'parent_folder': parent_folder,
-                'row': r,
-            })
+            raw_targets.append(self._build_target_entry(cache, patient_id, patient_name, row=r))
 
         selected_parents = {t['parent_folder'] for t in raw_targets if not t['is_child']}
         filtered_targets = []
@@ -304,27 +321,12 @@ class PatientOperationsManager:
             if len(sel_targets) > 1 and any(t['patient_id'] == patient_id for t in sel_targets):
                 targets = sel_targets
             else:
-                folder_name = self.mw.images_cache[patient_id].get('folder_name', patient_id) if (self.mw.images_cache and patient_id in self.mw.images_cache) else patient_id
-                is_child = bool(patient_name and str(patient_name).startswith("  ↳"))
-                is_derived = bool((self.mw.images_cache and self.mw.images_cache.get(patient_id, {}).get('is_derived')) or "[DERIVED" in str(patient_id))
-                targets = [{
-                    'patient_id': patient_id,
-                    'patient_name': patient_name,
-                    'is_child': is_child,
-                    'is_derived': is_derived,
-                    'folder_name': folder_name,
-                }]
+                targets = [self._build_target_entry(self.mw.images_cache, patient_id, patient_name)]
         else:
             targets = self.get_selected_targets(self.mw.images_table, self.mw.images_cache, is_archive=False)
 
-        # Protect derived rows: never delete study folder via delete_patient_action
-        if any(t.get('is_derived') for t in targets):
-            derived_only = [t for t in targets if t.get('is_derived')]
-            if len(derived_only) == len(targets) and len(targets) == 1:
-                self.delete_derived_series_action(targets[0]['patient_id'], is_archive=False)
-                return
-            targets = [t for t in targets if not t.get('is_derived')]
-
+        # Protect derived child rows: never delete study folder via delete_patient_action
+        targets = self._filter_derived_delete_targets(targets, is_archive=False)
         if not targets:
             return
 
@@ -495,26 +497,11 @@ class PatientOperationsManager:
             if len(sel_targets) > 1 and any(t['patient_id'] == patient_id for t in sel_targets):
                 targets = sel_targets
             else:
-                folder_name = self.mw.archive_cache[patient_id].get('folder_name', patient_id) if (self.mw.archive_cache and patient_id in self.mw.archive_cache) else patient_id
-                is_child = bool(patient_name and str(patient_name).startswith("  ↳"))
-                is_derived = bool((self.mw.archive_cache and self.mw.archive_cache.get(patient_id, {}).get('is_derived')) or "[DERIVED" in str(patient_id))
-                targets = [{
-                    'patient_id': patient_id,
-                    'patient_name': patient_name,
-                    'is_child': is_child,
-                    'is_derived': is_derived,
-                    'folder_name': folder_name,
-                }]
+                targets = [self._build_target_entry(self.mw.archive_cache, patient_id, patient_name)]
         else:
             targets = self.get_selected_targets(self.mw.archive_table, self.mw.archive_cache, is_archive=True)
 
-        if any(t.get('is_derived') for t in targets):
-            derived_only = [t for t in targets if t.get('is_derived')]
-            if len(derived_only) == len(targets) and len(targets) == 1:
-                self.delete_derived_series_action(targets[0]['patient_id'], is_archive=True)
-                return
-            targets = [t for t in targets if not t.get('is_derived')]
-
+        targets = self._filter_derived_delete_targets(targets, is_archive=True)
         if not targets:
             return
 

@@ -252,7 +252,7 @@ class ArchiveTab(QWidget):
                     if item in [modality_item, slices_item, area_item, study_item, folder_item, str_item, rtd_item, rtp_item]:
                         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
-                color = self._compute_row_color(data, config)
+                color = QColor("#A78BFA") if data.get('is_derived') else self._compute_row_color(data, config)
                 for item in [id_item, name_item, modality_item, slices_item, area_item, study_item, folder_item, str_item, rtd_item, rtp_item]:
                     item.setForeground(color)
 

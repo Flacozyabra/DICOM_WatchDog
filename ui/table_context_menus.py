@@ -139,6 +139,34 @@ class TableContextMenuManager:
                 self.mw.save_current_config()
                 self.mw.retranslate_ui()
 
+    @staticmethod
+    def _resolve_study_context(cache, patient_id, name_item):
+        cache_item = cache.get(patient_id, {}) if cache else {}
+        is_child_row = bool(name_item and name_item.text().startswith("  ↳"))
+        is_derived_row = bool(cache_item.get('is_derived') or "[DERIVED" in str(patient_id))
+        is_derived_only = bool(cache_item.get('derived_only', False))
+        is_derived_child = bool(is_derived_row and (not is_derived_only or is_child_row))
+        base_folder = cache_item.get('folder_name') or str(patient_id).split(" [DERIVED")[0]
+        folder_to_open = base_folder
+        if not is_child_row and ('/' in str(base_folder) or '\\' in str(base_folder)):
+            folder_to_open = str(base_folder).replace('\\', '/').split('/')[0]
+        return is_child_row, is_derived_child, base_folder, folder_to_open
+
+    def _exec_derived_child_menu(self, menu, viewport, pos, patient_id, folder_name, is_archive):
+        open_folder_action = QAction(tr_ui("ctx_open_folder"), self.mw)
+        open_folder_action.triggered.connect(lambda: self.mw.open_patient_folder(folder_name, is_archive=is_archive))
+
+        delete_derived_action = QAction(tr_ui("ctx_delete_derived"), self.mw)
+        delete_derived_action.triggered.connect(lambda: self.mw.patient_ops.delete_derived_series_action(patient_id, is_archive=is_archive))
+
+        delete_all_derived_action = QAction(tr_ui("ctx_delete_all_derived"), self.mw)
+        delete_all_derived_action.triggered.connect(lambda: self.mw.patient_ops.delete_all_derived_series_action(patient_id, is_archive=is_archive))
+
+        menu.addAction(open_folder_action)
+        menu.addAction(delete_derived_action)
+        menu.addAction(delete_all_derived_action)
+        menu.exec(viewport.mapToGlobal(pos))
+
     def show_images_context_menu(self, pos: QPoint):
         index = self.mw.images_table.indexAt(pos)
         if not index.isValid():
@@ -163,24 +191,14 @@ class TableContextMenuManager:
 
         menu = QMenu(self.mw)
 
-        cache_item = self.mw.images_cache.get(patient_id, {}) if self.mw.images_cache else {}
-        is_derived_row = bool(cache_item.get('is_derived') or "[DERIVED" in str(patient_id))
+        is_child_row, is_derived_child, base_folder, folder_to_open = self._resolve_study_context(
+            self.mw.images_cache, patient_id, name_item
+        )
 
-        if not is_multi and is_derived_row:
-            folder_name = cache_item.get('folder_name', str(patient_id).split(" [DERIVED")[0])
-            open_folder_action = QAction(tr_ui("ctx_open_folder"), self.mw)
-            open_folder_action.triggered.connect(lambda: self.mw.open_patient_folder(folder_name, is_archive=False))
-
-            delete_derived_action = QAction(tr_ui("ctx_delete_derived"), self.mw)
-            delete_derived_action.triggered.connect(lambda: self.mw.patient_ops.delete_derived_series_action(patient_id, is_archive=False))
-
-            delete_all_derived_action = QAction(tr_ui("ctx_delete_all_derived"), self.mw)
-            delete_all_derived_action.triggered.connect(lambda: self.mw.patient_ops.delete_all_derived_series_action(patient_id, is_archive=False))
-
-            menu.addAction(open_folder_action)
-            menu.addAction(delete_derived_action)
-            menu.addAction(delete_all_derived_action)
-            menu.exec(self.mw.images_table.viewport().mapToGlobal(pos))
+        if not is_multi and is_derived_child:
+            self._exec_derived_child_menu(
+                menu, self.mw.images_table.viewport(), pos, patient_id, base_folder, is_archive=False
+            )
             return
 
         if is_multi:
@@ -193,16 +211,8 @@ class TableContextMenuManager:
                 archive_action.triggered.connect(self.mw.move_to_archive_cmd)
                 menu.addAction(archive_action)
         else:
-            is_child_row = bool(name_item and name_item.text().startswith("  ↳"))
-            folder_to_open = patient_id
-            if not is_child_row and ('/' in str(patient_id) or '\\' in str(patient_id)):
-                folder_to_open = str(patient_id).replace('\\', '/').split('/')[0]
-
             ct_dir = self.mw.config.get('ct_images_dir', '')
-            folder_name = folder_to_open
-            if self.mw.images_cache and patient_id in self.mw.images_cache:
-                folder_name = self.mw.images_cache[patient_id].get('folder_name', folder_name)
-            study_folder = os.path.normpath(os.path.join(ct_dir, folder_name)) if ct_dir else ""
+            study_folder = os.path.normpath(os.path.join(ct_dir, base_folder)) if ct_dir else ""
 
             from ui.monaco_plan_analyzer import find_rtplan_file, open_plan_analyzer
             plan_file = find_rtplan_file(study_folder) if study_folder and os.path.isdir(study_folder) else None
@@ -263,24 +273,14 @@ class TableContextMenuManager:
 
         menu = QMenu(self.mw)
 
-        cache_item = self.mw.archive_cache.get(patient_id, {}) if self.mw.archive_cache else {}
-        is_derived_row = bool(cache_item.get('is_derived') or "[DERIVED" in str(patient_id))
+        is_child_row, is_derived_child, base_folder, folder_to_open = self._resolve_study_context(
+            self.mw.archive_cache, patient_id, name_item
+        )
 
-        if not is_multi and is_derived_row:
-            folder_name = cache_item.get('folder_name', str(patient_id).split(" [DERIVED")[0])
-            open_folder_action = QAction(tr_ui("ctx_open_folder"), self.mw)
-            open_folder_action.triggered.connect(lambda: self.mw.open_patient_folder(folder_name, is_archive=True))
-
-            delete_derived_action = QAction(tr_ui("ctx_delete_derived"), self.mw)
-            delete_derived_action.triggered.connect(lambda: self.mw.patient_ops.delete_derived_series_action(patient_id, is_archive=True))
-
-            delete_all_derived_action = QAction(tr_ui("ctx_delete_all_derived"), self.mw)
-            delete_all_derived_action.triggered.connect(lambda: self.mw.patient_ops.delete_all_derived_series_action(patient_id, is_archive=True))
-
-            menu.addAction(open_folder_action)
-            menu.addAction(delete_derived_action)
-            menu.addAction(delete_all_derived_action)
-            menu.exec(self.mw.archive_table.viewport().mapToGlobal(pos))
+        if not is_multi and is_derived_child:
+            self._exec_derived_child_menu(
+                menu, self.mw.archive_table.viewport(), pos, patient_id, base_folder, is_archive=True
+            )
             return
 
         if is_multi:
@@ -292,16 +292,8 @@ class TableContextMenuManager:
             delete_action.triggered.connect(lambda: self.mw.delete_archive_patient_action())
             menu.addAction(delete_action)
         else:
-            is_child_row = bool(name_item and name_item.text().startswith("  ↳"))
-            folder_to_open = patient_id
-            if not is_child_row and ('/' in str(patient_id) or '\\' in str(patient_id)):
-                folder_to_open = str(patient_id).replace('\\', '/').split('/')[0]
-
             archive_dir = self.mw.config.get('archive_dir', '')
-            folder_name = folder_to_open
-            if self.mw.archive_cache and patient_id in self.mw.archive_cache:
-                folder_name = self.mw.archive_cache[patient_id].get('folder_name', folder_name)
-            study_folder = os.path.normpath(os.path.join(archive_dir, folder_name)) if archive_dir else ""
+            study_folder = os.path.normpath(os.path.join(archive_dir, base_folder)) if archive_dir else ""
 
             from ui.monaco_plan_analyzer import find_rtplan_file, open_plan_analyzer
             plan_file = find_rtplan_file(study_folder) if study_folder and os.path.isdir(study_folder) else None
