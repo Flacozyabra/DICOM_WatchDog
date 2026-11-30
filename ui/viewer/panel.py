@@ -7,7 +7,7 @@ from collections import OrderedDict
 import numpy as np
 import pydicom
 
-from PyQt6.QtCore import Qt, pyqtSignal, QSize, QPoint, QPointF
+from PyQt6.QtCore import Qt, pyqtSignal, QSize, QPoint, QPointF, QCoreApplication
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFrame, QLabel,
     QPushButton, QComboBox, QSlider, QListWidget, QListWidgetItem,
@@ -2439,10 +2439,18 @@ class DicomViewerPanel(QWidget):
             if not ok:
                 self.mpr_active = False
                 self.btn_mpr.setChecked(False)
-        self._update_viewports_visibility()
-        if not self.mpr_active and self.current_index >= 0:
-            self.set_current_slice(self.current_index)
-        self._apply_mpr_window_maximize(self.mpr_active)
+                self._update_viewports_visibility()
+                self.update_buttons_style()
+                return
+            self.viewer.hide()
+            self.viewer_derived.hide()
+            self._apply_mpr_window_maximize(True)
+            self._update_viewports_visibility()
+        else:
+            self._update_viewports_visibility()
+            if self.current_index >= 0:
+                self.set_current_slice(self.current_index)
+            self._apply_mpr_window_maximize(False)
         self.update_buttons_style()
 
     def _ensure_mpr_volumes(self) -> bool:
@@ -2471,6 +2479,9 @@ class DicomViewerPanel(QWidget):
             files_derived=self.derived_files if need_derived else [],
             need_orig=need_orig,
             need_derived=need_derived,
+            structures=getattr(self.viewer, "structures", None),
+            enabled_structures=getattr(self.viewer, "enabled_structures", None),
+            show_structures=bool(getattr(self.viewer, "show_structures_globally", True)),
             parent=self
         )
 
@@ -2493,6 +2504,13 @@ class DicomViewerPanel(QWidget):
                     initial_zoom=default_zoom,
                     spline_coeffs=self.mpr_spline_orig
                 )
+                if getattr(worker, "structure_cache", None) is not None:
+                    self.mpr_container.set_structures(
+                        getattr(self.viewer, "structures", {}) or {},
+                        getattr(self.viewer, "enabled_structures", set()) or set(),
+                        bool(getattr(self.viewer, "show_structures_globally", True)),
+                        shared_cache=worker.structure_cache,
+                    )
                 self._last_mpr_orig_xy = (self.mpr_container.cur_x, self.mpr_container.cur_y)
             if res_der is not None:
                 self.mpr_vol_derived, self.mpr_ipp0_derived, self.mpr_spacing_derived = res_der
@@ -2540,8 +2558,13 @@ class DicomViewerPanel(QWidget):
 
         progress_dialog.exec()
         worker.wait()
+        try:
+            progress_dialog.hide()
+        except Exception:
+            pass
         self._dispose_qt_child(worker)
         self._dispose_qt_child(progress_dialog)
+        QCoreApplication.processEvents()
 
         if need_orig and self.mpr_vol_orig is None:
             return False

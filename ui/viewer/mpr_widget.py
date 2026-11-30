@@ -3,10 +3,11 @@ from __future__ import annotations
 import os
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from scipy.ndimage import distance_transform_edt, map_coordinates
 
-from PyQt6.QtCore import Qt, pyqtSignal, QPoint, QPointF, QRect, QRectF, QThread, QEvent, QTimer
+from PyQt6.QtCore import Qt, pyqtSignal, QPoint, QPointF, QRect, QRectF, QLineF, QThread, QEvent, QTimer
 from PyQt6.QtWidgets import (
     QWidget, QGridLayout, QFrame, QSizePolicy, QMenu, QMessageBox,
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton
@@ -31,7 +32,7 @@ from core.postprocessing.aligned import (
 from ui.settings_tabs.settings_utils import apply_dark_title_bar
 from themes.theme_manager import button_qss
 from .canvas import draw_ruler_overlay
-from .parsers import marching_squares_2d
+from .parsers import marching_squares_2d_segments
 
 
 # Safe Qt constants for both PyQt6 and PyQt5
@@ -89,6 +90,9 @@ class MprVolumeLoaderWorker(QThread):
         files_derived: list = None,
         need_orig: bool = True,
         need_derived: bool = False,
+        structures: dict = None,
+        enabled_structures: set = None,
+        show_structures: bool = True,
         parent=None
     ) -> None:
         super().__init__(parent)
@@ -96,8 +100,12 @@ class MprVolumeLoaderWorker(QThread):
         self.files_derived = list(files_derived) if files_derived else []
         self.need_orig = need_orig
         self.need_derived = need_derived
+        self.structures = structures or {}
+        self.enabled_structures = set(enabled_structures) if enabled_structures else set()
+        self.show_structures = bool(show_structures)
         self.spline_orig = None
         self.spline_derived = None
+        self.structure_cache = None
         self._is_cancelled = False
 
     def cancel(self) -> None:
@@ -116,9 +124,9 @@ class MprVolumeLoaderWorker(QThread):
             if self.need_orig:
                 def on_p_orig(cur: int, tot: int) -> None:
                     if total_stages == 2:
-                        pct = int((cur / tot) * 42)
+                        pct = int((cur / tot) * 40)
                     else:
-                        pct = int((cur / tot) * 85)
+                        pct = int((cur / tot) * 75)
                     msg = tr_ui("loading_dicom_files", cur, tot)
                     self.progress_signal.emit(pct, 100, msg)
 
@@ -130,10 +138,27 @@ class MprVolumeLoaderWorker(QThread):
                 if self._is_cancelled:
                     return
                 if res_orig is not None:
-                    self.progress_signal.emit(45 if total_stages == 2 else 90, 100, tr_ui("main_progress_launch") or "Preparing MPR...")
+                    self.progress_signal.emit(42 if total_stages == 2 else 80, 100, tr_ui("main_progress_launch") or "Preparing MPR...")
                     self.spline_orig = compute_cubic_spline_coeffs(res_orig[0])
                     if self._is_cancelled:
                         return
+                    if self.structures and self.show_structures and self.enabled_structures:
+                        self.structure_cache = MprStructureCache(
+                            self.structures, res_orig[0].shape, res_orig[1], res_orig[2]
+                        )
+                        base_s = 45 if total_stages == 2 else 85
+                        span_s = 5 if total_stages == 2 else 14
+                        self.structure_cache.prebuild(
+                            self.enabled_structures,
+                            on_progress=lambda idx, tot: self.progress_signal.emit(
+                                base_s + int((idx / max(1, tot)) * span_s),
+                                100,
+                                tr_ui("loading_rtstruct_data") or "Preparing structures...",
+                            ),
+                            is_cancelled=lambda: self._is_cancelled,
+                        )
+                        if self._is_cancelled:
+                            return
 
             if self.need_derived:
                 def on_p_der(cur: int, tot: int) -> None:
@@ -468,12 +493,15 @@ def _rasterize_polygons_centered(
     if not polys_vox or bh <= 0 or bw <= 0:
         return mask
 
-    ys = np.arange(bh, dtype=np.float64)[:, None] + 0.5 + float(y_start)
     for arr in polys_vox:
         if len(arr) < 3:
             continue
         x0 = arr[:, 0]
         y0 = arr[:, 1]
+        r_min = max(0, int(math.floor(float(y0.min()) - float(y_start) - 0.5)))
+        r_max = min(bh, int(math.ceil(float(y0.max()) - float(y_start) - 0.5)) + 1)
+        if r_max <= r_min:
+            continue
         x1 = np.roll(x0, -1)
         y1 = np.roll(y0, -1)
         dy = y1 - y0
@@ -481,11 +509,13 @@ def _rasterize_polygons_centered(
         if not np.any(valid):
             continue
         x0, y0, x1, y1, dy = x0[valid], y0[valid], x1[valid], y1[valid], dy[valid]
-        cond = ((y0[None, :] <= ys) & (ys < y1[None, :])) | ((y1[None, :] <= ys) & (ys < y0[None, :]))
-        for r in range(bh):
-            idx = np.where(cond[r])[0]
+        ys_sub = np.arange(r_min, r_max, dtype=np.float64)[:, None] + 0.5 + float(y_start)
+        cond = ((y0[None, :] <= ys_sub) & (ys_sub < y1[None, :])) | ((y1[None, :] <= ys_sub) & (ys_sub < y0[None, :]))
+        for local_r in range(r_max - r_min):
+            idx = np.where(cond[local_r])[0]
             if idx.size == 0:
                 continue
+            r = r_min + local_r
             xs = x0[idx] + (r + 0.5 + float(y_start) - y0[idx]) * (x1[idx] - x0[idx]) / dy[idx]
             xs.sort()
             for k in range(0, len(xs) - 1, 2):
@@ -545,6 +575,20 @@ class MprStructureCache:
         entry = self._build_roi_entry(roi_data)
         self._entries[roi_num] = entry
         return entry
+
+    def prebuild(self, enabled_names: set | None = None, on_progress=None, is_cancelled=None) -> None:
+        """Precompute 3D SDF cache entries for enabled ROIs (safe to call on worker thread)."""
+        target_nums = [
+            roi_num for roi_num, roi_data in self.structures.items()
+            if enabled_names is None or roi_data.get("name", "") in enabled_names
+        ]
+        total = len(target_nums)
+        for idx, roi_num in enumerate(target_nums):
+            if is_cancelled and is_cancelled():
+                return
+            self.get_roi_entry(roi_num)
+            if on_progress:
+                on_progress(idx + 1, total)
 
     def _build_roi_entry(self, roi_data: dict) -> dict:
         dy, dx, dz = self.spacing
@@ -610,13 +654,25 @@ class MprStructureCache:
         sdf_vol = np.empty((bz, bh, bw), dtype=np.float32)
         filled_flags = [False] * bz
 
-        for iz, polys in slice_polys.items():
-            kz = iz - z_start
+        def _compute_slice_sdf(item: tuple[int, list[np.ndarray]]) -> tuple[int, np.ndarray]:
+            iz, polys = item
             mask_2d = _rasterize_polygons_centered(polys, bh, bw, x_start, y_start)
             d_out = distance_transform_edt(~mask_2d, sampling=(dy, dx))
             d_in = distance_transform_edt(mask_2d, sampling=(dy, dx))
-            sdf_vol[kz] = (d_out - d_in).astype(np.float32)
-            filled_flags[kz] = True
+            return iz - z_start, (d_out - d_in).astype(np.float32)
+
+        items = list(slice_polys.items())
+        if len(items) >= 12 and (bh * bw) >= 16000:
+            workers = min(4, max(2, os.cpu_count() or 2))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for kz, slice_sdf in pool.map(_compute_slice_sdf, items):
+                    sdf_vol[kz] = slice_sdf
+                    filled_flags[kz] = True
+        else:
+            for item in items:
+                kz, slice_sdf = _compute_slice_sdf(item)
+                sdf_vol[kz] = slice_sdf
+                filled_flags[kz] = True
 
         # Cap boundary / skipped slices so zero-crossing closes at +/- 0.5*dz from contoured slices
         fallback_pos = np.float32(max(dz * 2.0, 4.0))
@@ -1023,7 +1079,7 @@ class MprSliceWidget(QWidget):
 
         span_x_full_mm = max(1e-3, abs(du_dnx))
         span_y_full_mm = max(1e-3, abs(dv_dny))
-        step_mm = max(0.5, min(c_dx, c_dy, c_dz, 1.0))
+        step_mm = max(1.0, min(c_dx, c_dy, c_dz))
 
         for roi_num, roi_data in self.structures.items():
             name = roi_data.get("name", "")
@@ -1031,6 +1087,7 @@ class MprSliceWidget(QWidget):
                 continue
             color = roi_data.get("color", QColor(0, 255, 0))
             path = QPainterPath()
+            lines: list[QLineF] = []
             poi_norm_pts: list[tuple[float, float]] = []
 
             if use_direct_axial:
@@ -1088,8 +1145,8 @@ class MprSliceWidget(QWidget):
                         ny1 = min(1.0, float(ny_vals.max()))
 
                         if nx1 > nx0 and ny1 > ny0:
-                            gw = max(16, min(256, int(math.ceil(span_x_full_mm * (nx1 - nx0) / step_mm)) + 2))
-                            gh = max(16, min(256, int(math.ceil(span_y_full_mm * (ny1 - ny0) / step_mm)) + 2))
+                            gw = max(16, min(192, int(math.ceil(span_x_full_mm * (nx1 - nx0) / step_mm)) + 2))
+                            gh = max(16, min(192, int(math.ceil(span_y_full_mm * (ny1 - ny0) / step_mm)) + 2))
 
                             nx_vec = np.linspace(nx0, nx1, gw, dtype=np.float32)
                             ny_vec = np.linspace(ny0, ny1, gh, dtype=np.float32)
@@ -1122,16 +1179,18 @@ class MprSliceWidget(QWidget):
                                 prefilter=False,
                             )
                             if float(sdf_patch.min()) <= 0.0 <= float(sdf_patch.max()):
-                                segments = marching_squares_2d(sdf_patch, 0.0)
-                                if segments:
-                                    sx = (nx1 - nx0) / max(1, gw - 1)
-                                    sy = (ny1 - ny0) / max(1, gh - 1)
-                                    for p1, p2 in segments:
-                                        path.moveTo(nx0 + p1[0] * sx, ny0 + p1[1] * sy)
-                                        path.lineTo(nx0 + p2[0] * sx, ny0 + p2[1] * sy)
+                                segs = marching_squares_2d_segments(sdf_patch, 0.0)
+                                if segs is not None and len(segs) > 0:
+                                    sx = np.float32((nx1 - nx0) / max(1, gw - 1))
+                                    sy = np.float32((ny1 - ny0) / max(1, gh - 1))
+                                    segs[:, 0] = np.float32(nx0) + segs[:, 0] * sx
+                                    segs[:, 2] = np.float32(nx0) + segs[:, 2] * sx
+                                    segs[:, 1] = np.float32(ny0) + segs[:, 1] * sy
+                                    segs[:, 3] = np.float32(ny0) + segs[:, 3] * sy
+                                    lines = [QLineF(x1, y1, x2, y2) for x1, y1, x2, y2 in segs.tolist()]
 
-            if not path.isEmpty() or poi_norm_pts:
-                self._cached_contour_drawables.append((color, path, poi_norm_pts))
+            if lines or not path.isEmpty() or poi_norm_pts:
+                self._cached_contour_drawables.append((color, lines, path, poi_norm_pts))
 
     def _paint_structures(
         self,
@@ -1151,17 +1210,20 @@ class MprSliceWidget(QWidget):
         painter.save()
         painter.translate(draw_x, draw_y)
         painter.scale(draw_w, draw_h)
-        for color, path, _ in self._cached_contour_drawables:
-            if path.isEmpty():
+        for color, lines, path, _ in self._cached_contour_drawables:
+            if not lines and path.isEmpty():
                 continue
             pen = QPen(color, 2.0, PEN_SOLID, CAP_ROUND, JOIN_ROUND)
             pen.setCosmetic(True)
             painter.setPen(pen)
             painter.setBrush(NO_BRUSH)
-            painter.drawPath(path)
+            if lines:
+                painter.drawLines(lines)
+            if not path.isEmpty():
+                painter.drawPath(path)
         painter.restore()
 
-        for color, _, pois in self._cached_contour_drawables:
+        for color, _, _, pois in self._cached_contour_drawables:
             if not pois:
                 continue
             pen = QPen(color, 2.0, PEN_SOLID)
@@ -1349,7 +1411,7 @@ class MprSliceWidget(QWidget):
     ) -> tuple[int, np.ndarray]:
         target_h = (
             self._get_isotropic_z_count()
-            if (getattr(self, "isotropic_sampling", True) and not draft)
+            if getattr(self, "isotropic_sampling", True)
             else n_z
         )
         if target_h > n_z:
@@ -1451,7 +1513,7 @@ class MprSliceWidget(QWidget):
                 getattr(self, "isotropic_sampling", True)
                 and self.plane_type in (PLANE_CORONAL, PLANE_SAGITTAL)
             ) else n_z
-            use_iso = not draft and iso_h > n_z
+            use_iso = iso_h > n_z
 
             if not is_rot:
                 if self.plane_type == PLANE_AXIAL:
@@ -1469,7 +1531,7 @@ class MprSliceWidget(QWidget):
             else:
                 slice_hu = self._extract_oblique_slice(draft=draft)
 
-            self._slice_is_draft = bool(draft and (is_rot or iso_h > n_z))
+            self._slice_is_draft = bool(draft and is_rot)
             self._cached_slice_hu = slice_hu
             _, _, _, _, _, _, n_idx, _ = self._get_plane_axes_spec()
             fc = self._get_float_cursor()
@@ -2050,11 +2112,6 @@ class MprSliceWidget(QWidget):
 
         parent_panel = self.parent()
         if hasattr(parent_panel, "_schedule_nav_update"):
-            self.cur_x = new_x
-            self.cur_y = new_y
-            self.cur_z = new_z
-            self._float_cur = list(new_float)
-            self.update()
             parent_panel._schedule_nav_update("wheel", self, new_x, new_y, new_z, new_float)
             self.slice_scrolled.emit(new_x, new_y, new_z)
         else:
@@ -2855,10 +2912,11 @@ class MprPanelWidget(QWidget):
                 v.update()
 
         self._pending_nav = (kind, source_view, self.cur_x, self.cur_y, self.cur_z, fc)
-        if kind == "pan":
-            self._nav_refine_timer.stop()
-        else:
+        need_refine = (kind != "pan" and source_view._is_rotated())
+        if need_refine:
             self._nav_refine_timer.start()
+        else:
+            self._nav_refine_timer.stop()
 
         now = time.perf_counter()
         if (now - self._last_nav_render_ts) >= 0.016 and not self._nav_coalesce_timer.isActive():
@@ -2883,9 +2941,11 @@ class MprPanelWidget(QWidget):
         self._pending_nav = None
         if pending is None:
             return
-        self._interactive_draft = True
+        source_view = pending[1]
+        use_draft = bool(pending[0] == "pan" or source_view._is_rotated())
+        self._interactive_draft = use_draft
         try:
-            self._apply_nav_payload(pending, draft=True)
+            self._apply_nav_payload(pending, draft=use_draft)
             self._last_nav_render_ts = time.perf_counter()
         finally:
             self._interactive_draft = False

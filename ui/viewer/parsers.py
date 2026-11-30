@@ -524,32 +524,29 @@ def load_rtplan(filepath: str) -> dict:
     return plan_data
 
 
-def marching_squares_2d(grid: np.ndarray, threshold: float) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+def marching_squares_2d_segments(grid: np.ndarray, threshold: float) -> np.ndarray | None:
     """
-    Быстрый 2D Marching Squares для поиска сегментов изолиний (изодоз) на скалярной сетке.
-    Возвращает список пар координат ((c1, r1), (c2, r2)) в пространстве индексов ячеек сетки.
+    Векторизованный 2D Marching Squares для поиска сегментов изолиний на скалярной сетке.
+    Возвращает float32-массив формы (M, 4) со строками [c1, r1, c2, r2] или None.
     """
     if grid.shape[0] < 2 or grid.shape[1] < 2:
-        return []
+        return None
 
     v0 = grid[:-1, :-1]  # TL
     v1 = grid[:-1, 1:]   # TR
     v2 = grid[1:, 1:]    # BR
     v3 = grid[1:, :-1]   # BL
 
-    b0 = v0 >= threshold
-    b1 = v1 >= threshold
-    b2 = v2 >= threshold
-    b3 = v3 >= threshold
-
-    case_index = (b0.astype(np.uint8) * 1 +
-                  b1.astype(np.uint8) * 2 +
-                  b2.astype(np.uint8) * 4 +
-                  b3.astype(np.uint8) * 8)
+    case_index = (
+        (v0 >= threshold).astype(np.uint8)
+        | ((v1 >= threshold).astype(np.uint8) << 1)
+        | ((v2 >= threshold).astype(np.uint8) << 2)
+        | ((v3 >= threshold).astype(np.uint8) << 3)
+    )
 
     active = (case_index > 0) & (case_index < 15)
     if not np.any(active):
-        return []
+        return None
 
     rows, cols = np.where(active)
     cases = case_index[rows, cols]
@@ -557,51 +554,47 @@ def marching_squares_2d(grid: np.ndarray, threshold: float) -> list[tuple[tuple[
     r_f = rows.astype(np.float32)
     c_f = cols.astype(np.float32)
 
-    v0_a = v0[rows, cols]
-    v1_a = v1[rows, cols]
-    v2_a = v2[rows, cols]
-    v3_a = v3[rows, cols]
+    v0_a = v0[rows, cols].astype(np.float32)
+    v1_a = v1[rows, cols].astype(np.float32)
+    v2_a = v2[rows, cols].astype(np.float32)
+    v3_a = v3[rows, cols].astype(np.float32)
 
-    eps = 1e-7
-    c_top = c_f + (threshold - v0_a) / (v1_a - v0_a + eps)
-    r_top = r_f
+    eps = np.float32(1e-7)
+    th = np.float32(threshold)
+    c_top = c_f + (th - v0_a) / (v1_a - v0_a + eps)
+    r_right = r_f + (th - v1_a) / (v2_a - v1_a + eps)
+    c_bot = c_f + (th - v3_a) / (v2_a - v3_a + eps)
+    r_left = r_f + (th - v0_a) / (v3_a - v0_a + eps)
 
-    c_right = c_f + 1.0
-    r_right = r_f + (threshold - v1_a) / (v2_a - v1_a + eps)
+    p_top = np.column_stack((c_top, r_f))
+    p_right = np.column_stack((c_f + np.float32(1.0), r_right))
+    p_bot = np.column_stack((c_bot, r_f + np.float32(1.0)))
+    p_left = np.column_stack((c_f, r_left))
 
-    c_bot = c_f + (threshold - v3_a) / (v2_a - v3_a + eps)
-    r_bot = r_f + 1.0
+    parts = []
+    for mask, p_a, p_b in (
+        ((cases == 1) | (cases == 14) | (cases == 5), p_left, p_top),
+        ((cases == 2) | (cases == 13) | (cases == 10), p_top, p_right),
+        ((cases == 3) | (cases == 12), p_left, p_right),
+        ((cases == 4) | (cases == 11) | (cases == 5), p_right, p_bot),
+        ((cases == 6) | (cases == 9), p_top, p_bot),
+        ((cases == 7) | (cases == 8) | (cases == 10), p_left, p_bot),
+    ):
+        if np.any(mask):
+            parts.append(np.hstack((p_a[mask], p_b[mask])))
 
-    c_left = c_f
-    r_left = r_f + (threshold - v0_a) / (v3_a - v0_a + eps)
+    return np.vstack(parts) if parts else None
 
-    segments = []
-    for idx, case in enumerate(cases):
-        p_top = (float(c_top[idx]), float(r_top[idx]))
-        p_right = (float(c_right[idx]), float(r_right[idx]))
-        p_bot = (float(c_bot[idx]), float(r_bot[idx]))
-        p_left = (float(c_left[idx]), float(r_left[idx]))
 
-        if case == 1 or case == 14:
-            segments.append((p_left, p_top))
-        elif case == 2 or case == 13:
-            segments.append((p_top, p_right))
-        elif case == 3 or case == 12:
-            segments.append((p_left, p_right))
-        elif case == 4 or case == 11:
-            segments.append((p_right, p_bot))
-        elif case == 5:
-            segments.append((p_left, p_top))
-            segments.append((p_right, p_bot))
-        elif case == 6 or case == 9:
-            segments.append((p_top, p_bot))
-        elif case == 7 or case == 8:
-            segments.append((p_left, p_bot))
-        elif case == 10:
-            segments.append((p_left, p_bot))
-            segments.append((p_top, p_right))
-
-    return segments
+def marching_squares_2d(grid: np.ndarray, threshold: float) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """
+    Быстрый 2D Marching Squares для поиска сегментов изолиний (изодоз) на скалярной сетке.
+    Возвращает список пар координат ((c1, r1), (c2, r2)) в пространстве индексов ячеек сетки.
+    """
+    segs = marching_squares_2d_segments(grid, threshold)
+    if segs is None or len(segs) == 0:
+        return []
+    return [((row[0], row[1]), (row[2], row[3])) for row in segs.tolist()]
 
 
 def get_dose_slice_at_z(dose_data: dict, target_z: float) -> np.ndarray | None:
