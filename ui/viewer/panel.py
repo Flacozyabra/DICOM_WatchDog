@@ -411,6 +411,7 @@ class DicomViewerPanel(QWidget):
         self.mpr_container_derived.window_changed.connect(self.on_window_changed)
         self.mpr_container_derived.navigation_refined.connect(lambda: self._on_mpr_nav_refined(False))
         self.mpr_container_derived.alignment_applied.connect(lambda res: self._on_mpr_alignment_applied(False, res))
+        self.mpr_container_derived.set_contour_donor_panel(self.mpr_container)
         self.mpr_container_derived.hide()
         center_layout.addWidget(self.mpr_container_derived, stretch=1)
 

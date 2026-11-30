@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import math
 import time
+import atexit
+import threading
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from scipy.ndimage import distance_transform_edt, map_coordinates
@@ -72,6 +74,33 @@ PLANE_SAGITTAL = "sagittal" # YZ plane (indexed by X)
 COLOR_AXIAL = QColor("#38BDF8")     # Cyan/Blue (Z plane)
 COLOR_CORONAL = QColor("#4ADE80")   # Green (Y plane)
 COLOR_SAGITTAL = QColor("#FB923C")  # Orange/Coral (X plane)
+
+
+_MPR_EXEC_LOCK = threading.Lock()
+_MPR_EXEC: ThreadPoolExecutor | None = None
+
+
+def _get_mpr_executor() -> ThreadPoolExecutor:
+    """Return shared lazy thread pool for pure NumPy/SciPy MPR slice and contour math."""
+    global _MPR_EXEC
+    with _MPR_EXEC_LOCK:
+        if _MPR_EXEC is None:
+            workers = min(4, max(2, os.cpu_count() or 4))
+            _MPR_EXEC = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="mpr_render")
+        return _MPR_EXEC
+
+
+@atexit.register
+def _shutdown_mpr_executor() -> None:
+    global _MPR_EXEC
+    with _MPR_EXEC_LOCK:
+        ex = _MPR_EXEC
+        _MPR_EXEC = None
+    if ex is not None:
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            ex.shutdown(wait=False)
 
 
 class MprVolumeLoaderWorker(QThread):
@@ -551,6 +580,7 @@ class MprStructureCache:
         self.ipp0 = [float(ipp0[0]), float(ipp0[1]), float(ipp0[2])]
         self.spacing = (float(spacing[0]), float(spacing[1]), float(spacing[2]))
         self._entries: dict[int, dict] = {}
+        self._lock = threading.Lock()
 
     def matches(
         self,
@@ -566,15 +596,20 @@ class MprStructureCache:
             and self.spacing == (float(spacing[0]), float(spacing[1]), float(spacing[2]))
         )
 
+    def has_roi_entry(self, roi_num: int) -> bool:
+        with self._lock:
+            return roi_num in self._entries
+
     def get_roi_entry(self, roi_num: int) -> dict | None:
-        if roi_num in self._entries:
-            return self._entries[roi_num]
+        with self._lock:
+            if roi_num in self._entries:
+                return self._entries[roi_num]
         roi_data = self.structures.get(roi_num)
         if not roi_data:
             return None
         entry = self._build_roi_entry(roi_data)
-        self._entries[roi_num] = entry
-        return entry
+        with self._lock:
+            return self._entries.setdefault(roi_num, entry)
 
     def prebuild(self, enabled_names: set | None = None, on_progress=None, is_cancelled=None) -> None:
         """Precompute 3D SDF cache entries for enabled ROIs (safe to call on worker thread)."""
@@ -801,6 +836,8 @@ class MprSliceWidget(QWidget):
         self.align_origin_mm: np.ndarray | None = None
         self._contours_dirty: bool = True
         self._cached_contour_drawables: list = []
+        self._contour_donor: MprSliceWidget | None = None
+        self._contour_ready_peer: MprSliceWidget | None = None
 
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus if hasattr(Qt, "FocusPolicy") else Qt.StrongFocus)
         self.setMouseTracking(True)
@@ -862,7 +899,8 @@ class MprSliceWidget(QWidget):
         rot_matrix: np.ndarray,
         angle: float,
         frame_origin_mm: np.ndarray | None = None,
-        draft: bool = False
+        draft: bool = False,
+        refresh: bool = True,
     ) -> None:
         self.rot_matrix = rot_matrix
         if frame_origin_mm is not None:
@@ -878,7 +916,8 @@ class MprSliceWidget(QWidget):
             norm_angle = round(norm_angle, 1)
         self.rotation_angle = norm_angle
         self._contours_dirty = True
-        self.refresh_slice(draft=draft)
+        if refresh:
+            self.refresh_slice(draft=draft)
 
     def set_rotation(self, angle: float) -> None:
         norm_angle = angle % 360.0
@@ -1028,33 +1067,66 @@ class MprSliceWidget(QWidget):
             (float(n_z - 1) - fz_val) * dz, -max(1.0, float(n_z - 1)) * dz,
         )
 
-    def _rebuild_slice_contours(self) -> None:
-        self._contours_dirty = False
-        self._cached_contour_drawables = []
+    def _can_reuse_donor_contours(
+        self,
+        donor: "MprSliceWidget | None",
+        target_draft: bool | None = None,
+    ) -> bool:
+        if donor is None or donor is self or self.vol is None or donor.vol is None:
+            return False
+        if self.align_rot_matrix is not None or donor.align_rot_matrix is not None:
+            return False
+        if self.plane_type != donor.plane_type or self.vol.shape != donor.vol.shape:
+            return False
+        if not np.allclose(self.spacing, donor.spacing, atol=1e-4):
+            return False
+        if not self.show_structures_globally or not donor.show_structures_globally:
+            return False
+        if self.enabled_structures != donor.enabled_structures:
+            return False
+        if self.structures is not donor.structures and self.structure_cache is not donor.structure_cache:
+            return False
+        my_draft = bool(getattr(self, "_slice_is_draft", False)) if target_draft is None else bool(target_draft)
+        if my_draft != bool(getattr(donor, "_slice_is_draft", False)):
+            return False
+        if not np.allclose(self.rot_matrix, donor.rot_matrix, atol=1e-5):
+            return False
+        if not np.allclose(self.frame_origin_mm, donor.frame_origin_mm, atol=1e-3):
+            return False
+        return bool(np.allclose(self._get_float_cursor(), donor._get_float_cursor(), atol=1e-4))
+
+    def _resolve_donor_contours(self) -> bool:
+        donor = getattr(self, "_contour_donor", None)
+        if self._can_reuse_donor_contours(donor):
+            if donor._contours_dirty:
+                donor._rebuild_slice_contours()
+            self._cached_contour_drawables = donor._cached_contour_drawables
+            self._contours_dirty = False
+            return True
+
+        peer = getattr(self, "_contour_ready_peer", None)
+        if peer is not None and not peer._contours_dirty and self._can_reuse_donor_contours(peer):
+            self._cached_contour_drawables = peer._cached_contour_drawables
+            self._contours_dirty = False
+            return True
+
+        return False
+
+    def _compute_sdf_contour_segments(
+        self,
+        is_draft_contours: bool,
+    ) -> list[tuple[int, np.ndarray | None, list[tuple[float, float]]]]:
+        cache = self.structure_cache
         if (
             self.vol is None
+            or cache is None
             or not self.show_structures_globally
             or not self.structures
             or not self.enabled_structures
         ):
-            return
+            return []
 
-        cache = self.structure_cache
-        if cache is None:
-            return
-
-        n_z, rows, cols = self.vol.shape
-        dy, dx, dz = float(self.spacing[0]), float(self.spacing[1]), float(self.spacing[2])
         c_dy, c_dx, c_dz = cache.spacing
-        c_ipp0_x, c_ipp0_y, c_ipp0_z = cache.ipp0
-        _, c_rows, c_cols = cache.vol_shape
-
-        use_direct_axial = (
-            self.plane_type == PLANE_AXIAL
-            and not self._is_rotated()
-            and not self._has_align_transform()
-        )
-
         col_a, col_b, col_n, u0_mm, du_dnx, v0_mm, dv_dny = self._get_plane_screen_mapping()
 
         R_der = getattr(self, "rot_matrix", np.eye(3, dtype=np.float64))
@@ -1080,25 +1152,150 @@ class MprSliceWidget(QWidget):
 
         span_x_full_mm = max(1e-3, abs(du_dnx))
         span_y_full_mm = max(1e-3, abs(dv_dny))
-        is_draft_contours = bool(getattr(self, "_slice_is_draft", False))
         grid_cap = 80 if is_draft_contours else 192
         base_step_mm = max(1.0, min(c_dx, c_dy, c_dz))
         step_mm = base_step_mm * (192.0 / grid_cap) if is_draft_contours else base_step_mm
 
+        raw_items: list[tuple[int, np.ndarray | None, list[tuple[float, float]]]] = []
         for roi_num, roi_data in self.structures.items():
-            name = roi_data.get("name", "")
-            if name not in self.enabled_structures:
+            if roi_data.get("name", "") not in self.enabled_structures:
+                continue
+            entry = cache.get_roi_entry(roi_num)
+            if entry is None:
+                continue
+
+            poi_norm_pts: list[tuple[float, float]] = []
+            for poi_mm in entry.get("pois_mm", []):
+                q_mm = R_eff.T @ (poi_mm - c_eff)
+                if abs(float(q_mm[col_n])) <= poi_tol:
+                    nx = (float(q_mm[col_a]) - u0_mm) / du_dnx
+                    ny = (float(q_mm[col_b]) - v0_mm) / dv_dny
+                    if -0.05 <= nx <= 1.05 and -0.05 <= ny <= 1.05:
+                        poi_norm_pts.append((nx, ny))
+
+            segs = None
+            if entry.get("has_sdf"):
+                bbox_corners = entry["bbox_corners_mm"]
+                Q = (bbox_corners - c_eff) @ R_eff
+                w_vals = Q[:, col_n]
+                if float(w_vals.min()) <= 0.0 <= float(w_vals.max()):
+                    nx_vals = (Q[:, col_a] - u0_mm) / du_dnx
+                    ny_vals = (Q[:, col_b] - v0_mm) / dv_dny
+                    nx0 = max(0.0, float(nx_vals.min()))
+                    nx1 = min(1.0, float(nx_vals.max()))
+                    ny0 = max(0.0, float(ny_vals.min()))
+                    ny1 = min(1.0, float(ny_vals.max()))
+
+                    if nx1 > nx0 and ny1 > ny0:
+                        gw = max(16, min(grid_cap, int(math.ceil(span_x_full_mm * (nx1 - nx0) / step_mm)) + 2))
+                        gh = max(16, min(grid_cap, int(math.ceil(span_y_full_mm * (ny1 - ny0) / step_mm)) + 2))
+
+                        nx_vec = np.linspace(nx0, nx1, gw, dtype=np.float32)
+                        ny_vec = np.linspace(ny0, ny1, gh, dtype=np.float32)
+                        u_1d = (np.float32(u0_mm) + nx_vec * np.float32(du_dnx))[None, :]
+                        v_1d = (np.float32(v0_mm) + ny_vec * np.float32(dv_dny))[:, None]
+
+                        coords = np.empty((3, gh, gw), dtype=np.float32)
+                        coords[0] = (
+                            np.float32(c_eff[2])
+                            + u_1d * np.float32(R_eff[2, col_a])
+                            + v_1d * np.float32(R_eff[2, col_b])
+                        ) * np.float32(1.0 / c_dz) - np.float32(entry["z_start"])
+                        coords[1] = (
+                            np.float32(c_eff[1])
+                            + u_1d * np.float32(R_eff[1, col_a])
+                            + v_1d * np.float32(R_eff[1, col_b])
+                        ) * np.float32(1.0 / c_dy) - np.float32(entry["y_start"] + 0.5)
+                        coords[2] = (
+                            np.float32(c_eff[0])
+                            + u_1d * np.float32(R_eff[0, col_a])
+                            + v_1d * np.float32(R_eff[0, col_b])
+                        ) * np.float32(1.0 / c_dx) - np.float32(entry["x_start"] + 0.5)
+
+                        sdf_patch = map_coordinates(
+                            entry["sdf_vol"],
+                            coords,
+                            order=1,
+                            mode="constant",
+                            cval=10.0,
+                            prefilter=False,
+                        )
+                        if float(sdf_patch.min()) <= 0.0 <= float(sdf_patch.max()):
+                            segs = marching_squares_2d_segments(sdf_patch, 0.0)
+                            if segs is not None and len(segs) > 0:
+                                sx = np.float32((nx1 - nx0) / max(1, gw - 1))
+                                sy = np.float32((ny1 - ny0) / max(1, gh - 1))
+                                segs[:, 0] = np.float32(nx0) + segs[:, 0] * sx
+                                segs[:, 2] = np.float32(nx0) + segs[:, 2] * sx
+                                segs[:, 1] = np.float32(ny0) + segs[:, 1] * sy
+                                segs[:, 3] = np.float32(ny0) + segs[:, 3] * sy
+
+            if (segs is not None and len(segs) > 0) or poi_norm_pts:
+                raw_items.append((roi_num, segs, poi_norm_pts))
+        return raw_items
+
+    def _apply_sdf_contour_segments(
+        self,
+        raw_items: list[tuple[int, np.ndarray | None, list[tuple[float, float]]]],
+    ) -> None:
+        drawables = []
+        for roi_num, segs, poi_norm_pts in raw_items:
+            roi_data = self.structures.get(roi_num)
+            if not roi_data:
                 continue
             color = roi_data.get("color", QColor(0, 255, 0))
-            path = QPainterPath()
-            lines: list[QLineF] = []
-            poi_norm_pts: list[tuple[float, float]] = []
+            lines = (
+                [QLineF(x1, y1, x2, y2) for x1, y1, x2, y2 in segs.tolist()]
+                if (segs is not None and len(segs) > 0)
+                else []
+            )
+            if lines or poi_norm_pts:
+                drawables.append((color, lines, QPainterPath(), poi_norm_pts))
+        self._cached_contour_drawables = drawables
+        self._contours_dirty = False
 
-            if use_direct_axial:
-                slice_z_mm = c_ipp0_z + float(fc[2]) * c_dz
-                z_tol = 0.5 * c_dz + 0.05
-                denom_x = max(1.0, float(cols - 1)) * dx
-                denom_y = max(1.0, float(rows - 1)) * dy
+    def _rebuild_slice_contours(self) -> None:
+        self._contours_dirty = False
+        self._cached_contour_drawables = []
+        if (
+            self.vol is None
+            or not self.show_structures_globally
+            or not self.structures
+            or not self.enabled_structures
+        ):
+            return
+
+        cache = self.structure_cache
+        if cache is None:
+            return
+
+        if self._resolve_donor_contours():
+            return
+
+        n_z, rows, cols = self.vol.shape
+        dy, dx, dz = float(self.spacing[0]), float(self.spacing[1]), float(self.spacing[2])
+        c_dy, c_dx, c_dz = cache.spacing
+        c_ipp0_x, c_ipp0_y, c_ipp0_z = cache.ipp0
+        fc = self._get_float_cursor()
+
+        use_direct_axial = (
+            self.plane_type == PLANE_AXIAL
+            and not self._is_rotated()
+            and not self._has_align_transform()
+        )
+
+        if use_direct_axial:
+            slice_z_mm = c_ipp0_z + float(fc[2]) * c_dz
+            z_tol = 0.5 * c_dz + 0.05
+            denom_x = max(1.0, float(cols - 1)) * dx
+            denom_y = max(1.0, float(rows - 1)) * dy
+
+            for roi_data in self.structures.values():
+                if roi_data.get("name", "") not in self.enabled_structures:
+                    continue
+                color = roi_data.get("color", QColor(0, 255, 0))
+                path = QPainterPath()
+                poi_norm_pts: list[tuple[float, float]] = []
 
                 for contour in roi_data.get("contours", []):
                     pts = contour.get("points")
@@ -1123,78 +1320,14 @@ class MprSliceWidget(QWidget):
                         if not poly.isEmpty():
                             path.addPolygon(poly)
                             path.closeSubpath()
-            else:
-                entry = cache.get_roi_entry(roi_num)
-                if entry is None:
-                    continue
 
-                for poi_mm in entry.get("pois_mm", []):
-                    q_mm = R_eff.T @ (poi_mm - c_eff)
-                    if abs(float(q_mm[col_n])) <= poi_tol:
-                        nx = (float(q_mm[col_a]) - u0_mm) / du_dnx
-                        ny = (float(q_mm[col_b]) - v0_mm) / dv_dny
-                        if -0.05 <= nx <= 1.05 and -0.05 <= ny <= 1.05:
-                            poi_norm_pts.append((nx, ny))
+                if not path.isEmpty() or poi_norm_pts:
+                    self._cached_contour_drawables.append((color, [], path, poi_norm_pts))
+            return
 
-                if entry.get("has_sdf"):
-                    bbox_corners = entry["bbox_corners_mm"]
-                    Q = (bbox_corners - c_eff) @ R_eff
-                    w_vals = Q[:, col_n]
-                    if float(w_vals.min()) <= 0.0 <= float(w_vals.max()):
-                        nx_vals = (Q[:, col_a] - u0_mm) / du_dnx
-                        ny_vals = (Q[:, col_b] - v0_mm) / dv_dny
-                        nx0 = max(0.0, float(nx_vals.min()))
-                        nx1 = min(1.0, float(nx_vals.max()))
-                        ny0 = max(0.0, float(ny_vals.min()))
-                        ny1 = min(1.0, float(ny_vals.max()))
-
-                        if nx1 > nx0 and ny1 > ny0:
-                            gw = max(16, min(grid_cap, int(math.ceil(span_x_full_mm * (nx1 - nx0) / step_mm)) + 2))
-                            gh = max(16, min(grid_cap, int(math.ceil(span_y_full_mm * (ny1 - ny0) / step_mm)) + 2))
-
-                            nx_vec = np.linspace(nx0, nx1, gw, dtype=np.float32)
-                            ny_vec = np.linspace(ny0, ny1, gh, dtype=np.float32)
-                            u_1d = (np.float32(u0_mm) + nx_vec * np.float32(du_dnx))[None, :]
-                            v_1d = (np.float32(v0_mm) + ny_vec * np.float32(dv_dny))[:, None]
-
-                            coords = np.empty((3, gh, gw), dtype=np.float32)
-                            coords[0] = (
-                                np.float32(c_eff[2])
-                                + u_1d * np.float32(R_eff[2, col_a])
-                                + v_1d * np.float32(R_eff[2, col_b])
-                            ) * np.float32(1.0 / c_dz) - np.float32(entry["z_start"])
-                            coords[1] = (
-                                np.float32(c_eff[1])
-                                + u_1d * np.float32(R_eff[1, col_a])
-                                + v_1d * np.float32(R_eff[1, col_b])
-                            ) * np.float32(1.0 / c_dy) - np.float32(entry["y_start"] + 0.5)
-                            coords[2] = (
-                                np.float32(c_eff[0])
-                                + u_1d * np.float32(R_eff[0, col_a])
-                                + v_1d * np.float32(R_eff[0, col_b])
-                            ) * np.float32(1.0 / c_dx) - np.float32(entry["x_start"] + 0.5)
-
-                            sdf_patch = map_coordinates(
-                                entry["sdf_vol"],
-                                coords,
-                                order=1,
-                                mode="constant",
-                                cval=10.0,
-                                prefilter=False,
-                            )
-                            if float(sdf_patch.min()) <= 0.0 <= float(sdf_patch.max()):
-                                segs = marching_squares_2d_segments(sdf_patch, 0.0)
-                                if segs is not None and len(segs) > 0:
-                                    sx = np.float32((nx1 - nx0) / max(1, gw - 1))
-                                    sy = np.float32((ny1 - ny0) / max(1, gh - 1))
-                                    segs[:, 0] = np.float32(nx0) + segs[:, 0] * sx
-                                    segs[:, 2] = np.float32(nx0) + segs[:, 2] * sx
-                                    segs[:, 1] = np.float32(ny0) + segs[:, 1] * sy
-                                    segs[:, 3] = np.float32(ny0) + segs[:, 3] * sy
-                                    lines = [QLineF(x1, y1, x2, y2) for x1, y1, x2, y2 in segs.tolist()]
-
-            if lines or not path.isEmpty() or poi_norm_pts:
-                self._cached_contour_drawables.append((color, lines, path, poi_norm_pts))
+        is_draft_contours = bool(getattr(self, "_slice_is_draft", False))
+        raw_items = self._compute_sdf_contour_segments(is_draft_contours)
+        self._apply_sdf_contour_segments(raw_items)
 
     def _paint_structures(
         self,
@@ -1285,6 +1418,7 @@ class MprSliceWidget(QWidget):
         self._coord_buf = None
         self._idx_cache.clear()
         self._iso_z_cache.clear()
+        self._lin_cache.clear()
         self._rendered_axis_float = None
         self._rendered_axis_int = None
         self._slice_is_draft = False
@@ -1306,8 +1440,9 @@ class MprSliceWidget(QWidget):
         cur_y: int,
         cur_z: int,
         float_cur: list[float] | tuple[float, float, float] | None = None,
-        draft: bool = False
-    ) -> None:
+        draft: bool = False,
+        refresh: bool = True,
+    ) -> bool:
         if float_cur is not None:
             new_float = [float(float_cur[0]), float(float_cur[1]), float(float_cur[2])]
         elif getattr(self, "_is_panning", False) and getattr(self, "_float_cur", None) is not None:
@@ -1337,10 +1472,11 @@ class MprSliceWidget(QWidget):
         self.cur_z = cur_z
         self._float_cur = new_float
 
-        if need_slice_refresh:
-            self.refresh_slice(draft=draft)
-        else:
+        if not need_slice_refresh:
             self.update()
+        elif refresh:
+            self.refresh_slice(draft=draft)
+        return need_slice_refresh
 
     def _update_pixmap_from_hu(self, slice_hu: np.ndarray) -> None:
         ww = max(1.0, float(self.window_width))
@@ -1518,21 +1654,21 @@ class MprSliceWidget(QWidget):
                 self.spline_coeffs = coeffs
         return sample_oblique_slice(self.vol, coords, spline_coeffs=coeffs, order=3, clamp_neighbors=True)
 
-    def refresh_slice(self, draft: bool = False) -> None:
+    def _clamp_cursor_to_volume(self) -> None:
         if self.vol is None:
-            self._cached_slice_hu = None
-            self._slice_is_draft = False
-            self._rendered_axis_float = None
-            self._rendered_axis_int = None
-            self.current_pixmap = None
-            self.update()
             return
-
         n_z, rows, cols = self.vol.shape
         self.cur_z = max(0, min(n_z - 1, self.cur_z))
         self.cur_y = max(0, min(rows - 1, self.cur_y))
         self.cur_x = max(0, min(cols - 1, self.cur_x))
 
+    def _compute_slice_hu(
+        self, draft: bool = False
+    ) -> tuple[np.ndarray, bool, float, int] | None:
+        """Pure NumPy/SciPy slice extraction safe to run in worker threads."""
+        if self.vol is None:
+            return None
+        n_z = int(self.vol.shape[0])
         try:
             is_rot = self._is_rotated()
             iso_h = self._get_isotropic_z_count() if (
@@ -1553,19 +1689,23 @@ class MprSliceWidget(QWidget):
                     if use_iso:
                         slice_hu = resample_slice_z_isotropic(slice_hu, iso_h)
                 else:
-                    return
+                    return None
             else:
                 slice_hu = self._extract_oblique_slice(draft=draft)
 
-            self._slice_is_draft = bool(draft and is_rot)
-            self._cached_slice_hu = slice_hu
             _, _, _, _, _, _, n_idx, _ = self._get_plane_axes_spec()
             fc = self._get_float_cursor()
-            self._rendered_axis_float = float(fc[n_idx])
-            self._rendered_axis_int = int((self.cur_x, self.cur_y, self.cur_z)[n_idx])
-            self._contours_dirty = True
-            self._update_pixmap_from_hu(slice_hu)
+            axis_float = float(fc[n_idx])
+            axis_int = int((self.cur_x, self.cur_y, self.cur_z)[n_idx])
+            return slice_hu, bool(draft and is_rot), axis_float, axis_int
         except Exception:
+            return None
+
+    def _apply_computed_slice(
+        self, computed: tuple[np.ndarray, bool, float, int] | None
+    ) -> None:
+        """Apply computed slice array to widget pixmap/state on the GUI thread."""
+        if computed is None:
             self._cached_slice_hu = None
             self._slice_is_draft = False
             self._rendered_axis_float = None
@@ -1573,8 +1713,30 @@ class MprSliceWidget(QWidget):
             self._cached_contour_drawables = []
             self._contours_dirty = True
             self.current_pixmap = None
+            self.update()
+            return
 
+        slice_hu, is_draft_flag, axis_float, axis_int = computed
+        self._slice_is_draft = is_draft_flag
+        self._cached_slice_hu = slice_hu
+        self._rendered_axis_float = axis_float
+        self._rendered_axis_int = axis_int
+        self._contours_dirty = True
+        self._update_pixmap_from_hu(slice_hu)
         self.update()
+
+    def refresh_slice(self, draft: bool = False) -> None:
+        if self.vol is None:
+            self._cached_slice_hu = None
+            self._slice_is_draft = False
+            self._rendered_axis_float = None
+            self._rendered_axis_int = None
+            self.current_pixmap = None
+            self.update()
+            return
+
+        self._clamp_cursor_to_volume()
+        self._apply_computed_slice(self._compute_slice_hu(draft=draft))
 
     def _get_physical_dims(self) -> tuple[float, float, int, int]:
         """Returns (phys_w_mm, phys_h_mm, img_w, img_h)."""
@@ -2480,6 +2642,88 @@ class MprPanelWidget(QWidget):
         for v in (self.view_axial, self.view_coronal, self.view_sagittal):
             v.clear_volume()
 
+    def set_contour_donor_panel(self, donor_panel: "MprPanelWidget | None") -> None:
+        """Link derived MPR views to reuse identical contours from original MPR views."""
+        pairs = (
+            (self.view_axial, donor_panel.view_axial if donor_panel else None),
+            (self.view_coronal, donor_panel.view_coronal if donor_panel else None),
+            (self.view_sagittal, donor_panel.view_sagittal if donor_panel else None),
+        )
+        for v, donor in pairs:
+            v._contour_donor = donor
+            if donor is not None:
+                donor._contour_ready_peer = v
+
+    def _refresh_views_batch(self, views: list[MprSliceWidget], draft: bool) -> None:
+        """Compute slice HU (and SDF contours when needed) across views in parallel."""
+        active = [v for v in views if v.vol is not None]
+        for v in views:
+            if v.vol is None:
+                v.refresh_slice(draft=draft)
+        if not active:
+            return
+        if len(active) == 1:
+            active[0].refresh_slice(draft=draft)
+            return
+
+        for v in active:
+            v._clamp_cursor_to_volume()
+        if not draft and any(v._is_rotated() for v in active):
+            self.ensure_spline_coeffs()
+
+        work_items: list[tuple[MprSliceWidget, bool, bool]] = []
+        donor_views: list[MprSliceWidget] = []
+        for v in active:
+            is_rot = v._is_rotated()
+            target_draft = bool(draft and is_rot)
+            want_contours = False
+            if (
+                v.show_structures_globally
+                and v.structures
+                and v.enabled_structures
+                and v.structure_cache is not None
+            ):
+                direct_axial = (v.plane_type == PLANE_AXIAL and not is_rot and not v._has_align_transform())
+                peer = getattr(v, "_contour_ready_peer", None)
+                can_reuse_donor = (
+                    v._can_reuse_donor_contours(getattr(v, "_contour_donor", None), target_draft=target_draft)
+                    or (
+                        peer is not None
+                        and not peer._contours_dirty
+                        and v._can_reuse_donor_contours(peer, target_draft=target_draft)
+                    )
+                )
+                if can_reuse_donor:
+                    donor_views.append(v)
+                elif not direct_axial:
+                    want_contours = True
+                    cache = v.structure_cache
+                    for roi_num, roi_data in v.structures.items():
+                        if roi_data.get("name", "") in v.enabled_structures and not cache.has_roi_entry(roi_num):
+                            cache.get_roi_entry(roi_num)
+
+            work_items.append((v, target_draft, want_contours))
+
+        def _compute_one(item: tuple[MprSliceWidget, bool, bool]):
+            v_item, is_dr, calc_ct = item
+            slice_res = v_item._compute_slice_hu(draft=draft)
+            ct_res = (
+                v_item._compute_sdf_contour_segments(is_dr)
+                if (slice_res is not None and calc_ct)
+                else None
+            )
+            return slice_res, ct_res
+
+        results = list(_get_mpr_executor().map(_compute_one, work_items))
+        for (v_item, _, _), (slice_res, ct_res) in zip(work_items, results):
+            v_item._apply_computed_slice(slice_res)
+            if ct_res is not None:
+                v_item._apply_sdf_contour_segments(ct_res)
+
+        for v_donor in donor_views:
+            if v_donor._contours_dirty:
+                v_donor._resolve_donor_contours()
+
     def set_cursor(
         self,
         cur_x: int,
@@ -2497,8 +2741,12 @@ class MprPanelWidget(QWidget):
             else [float(cur_x), float(cur_y), float(cur_z)]
         )
 
-        for v in (self.view_axial, self.view_coronal, self.view_sagittal):
-            v.set_cursor(cur_x, cur_y, cur_z, float_cur=self._float_cur, draft=draft)
+        to_refresh = [
+            v for v in (self.view_axial, self.view_coronal, self.view_sagittal)
+            if v.set_cursor(cur_x, cur_y, cur_z, float_cur=self._float_cur, draft=draft, refresh=False)
+        ]
+        if to_refresh:
+            self._refresh_views_batch(to_refresh, draft=draft)
 
     def scroll_axial_to(self, target_z: int, draft: bool = False) -> None:
         """Scroll axial plane along rotated axis R[:, 2] while keeping Coronal and Sagittal fixed."""
@@ -2512,9 +2760,12 @@ class MprPanelWidget(QWidget):
 
     def refine_draft_views(self) -> None:
         """Re-render only slices currently showing draft preview at full quality."""
-        for v in (self.view_axial, self.view_coronal, self.view_sagittal):
-            if getattr(v, "_slice_is_draft", False):
-                v.refresh_slice(draft=False)
+        to_refine = [
+            v for v in (self.view_axial, self.view_coronal, self.view_sagittal)
+            if getattr(v, "_slice_is_draft", False)
+        ]
+        if to_refine:
+            self._refresh_views_batch(to_refine, draft=False)
 
     def _on_subview_window_changed(self, width: float, center: float) -> None:
         self.set_window_params(width, center)
@@ -2630,12 +2881,20 @@ class MprPanelWidget(QWidget):
         self._rot_matrix = np.eye(3, dtype=np.float64) if is_identity else R_new
         self._frame_origin_mm = O_new
 
-        for v in (self.view_axial, self.view_coronal, self.view_sagittal):
+        views = [self.view_axial, self.view_coronal, self.view_sagittal]
+        for v in views:
             a = (
                 0.0 if is_reset else
                 (self.rot_z if v.plane_type == PLANE_AXIAL else (self.rot_y if v.plane_type == PLANE_CORONAL else self.rot_x))
             )
-            v.set_rotation_matrix(self._rot_matrix, a, frame_origin_mm=self._frame_origin_mm, draft=draft)
+            v.set_rotation_matrix(
+                self._rot_matrix,
+                a,
+                frame_origin_mm=self._frame_origin_mm,
+                draft=draft,
+                refresh=False,
+            )
+        self._refresh_views_batch(views, draft=draft)
 
         if cursor_changed:
             self.cursor_changed.emit(self.cur_x, self.cur_y, self.cur_z)
