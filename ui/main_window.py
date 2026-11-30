@@ -251,6 +251,7 @@ class MainWindow(QMainWindow):
     def _transfer_cache_entries(src_cache, dst_cache, keys):
         """Pop keys from src_cache, transfer into dst_cache if initialized, and return removed relative paths."""
         removed_rel = []
+        seen_rel = set()
         if src_cache is None:
             return removed_rel
         for k in keys:
@@ -258,7 +259,8 @@ class MainWindow(QMainWindow):
             if not entry:
                 continue
             fn = entry.get('folder_name', k)
-            if fn and not entry.get('is_derived'):
+            if fn and (not entry.get('is_derived') or entry.get('derived_only')) and fn not in seen_rel:
+                seen_rel.add(fn)
                 removed_rel.append(fn)
             if dst_cache is not None:
                 dst_cache[k] = entry
@@ -377,10 +379,13 @@ class MainWindow(QMainWindow):
                         keys_to_update.append(k)
 
                 removed_rel = []
+                seen_rel = set()
                 for old_key in keys_to_update:
                     entry = target_cache.pop(old_key)
-                    if 'folder_name' in entry and not entry.get('is_derived'):
-                        removed_rel.append(entry['folder_name'])
+                    fn = entry.get('folder_name')
+                    if fn and (not entry.get('is_derived') or entry.get('derived_only')) and fn not in seen_rel:
+                        seen_rel.add(fn)
+                        removed_rel.append(fn)
                     entry['patient_id'] = new_id
                     if 'folder_name' in entry:
                         entry['folder_name'] = entry['folder_name'].replace(old_folder_name, new_folder_name, 1)
@@ -1902,6 +1907,7 @@ class MainWindow(QMainWindow):
         try:
             from collections import defaultdict
             derived_map = defaultdict(dict)
+            derived_meta = {}
             for rel_p, d in (mem_cache or {}).items():
                 if d.get('is_derived') or "[DERIVED" in str(rel_p):
                     fn = d.get('folder_name', str(rel_p).split(" [DERIVED")[0])
@@ -1909,6 +1915,8 @@ class MainWindow(QMainWindow):
                     cnt = int(d.get('slices', 0))
                     if pref and cnt > 0:
                         derived_map[fn][pref] = cnt
+                    if fn and fn not in derived_meta:
+                        derived_meta[fn] = d
 
             cache_data = load_fn() or {}
             if removed_rel_paths and cache_data:
@@ -1920,41 +1928,61 @@ class MainWindow(QMainWindow):
                     if os.path.normcase(os.path.normpath(ck)) in removed_norm:
                         del cache_data[ck]
 
+            folders_to_sync = []
+            written_rel_paths = set()
             for rel_p, d in (mem_cache or {}).items():
                 if d.get('is_derived') or "[DERIVED" in str(rel_p):
                     continue
+                written_rel_paths.add(rel_p)
+                der_series = dict(d.get('derived_series') or {})
+                if rel_p in derived_map:
+                    der_series.update(derived_map[rel_p])
+                orig_slices = int(d.get('orig_slices', d.get('slices', 0)))
+                der_slices = int(d.get('derived_slices', 0)) or sum(der_series.values())
+                has_der = bool(d.get('has_derived', False) or der_series)
+                folders_to_sync.append((
+                    rel_p, d, d.get('modality', 'CT'), d.get('body_part', 'Unknown'),
+                    d.get('slices', 0), orig_slices, has_der, der_slices, der_series
+                ))
+
+            for fn, pref_counts in derived_map.items():
+                if fn in written_rel_paths:
+                    continue
+                d = derived_meta.get(fn, {})
+                bp = str(d.get('base_body_part') or d.get('body_part', 'Unknown'))
+                if bp.endswith(' (Derived)'):
+                    bp = bp[:-len(' (Derived)')] or 'Unknown'
+                der_slices = sum(pref_counts.values())
+                folders_to_sync.append((
+                    fn, d, d.get('base_modality', 'CT'), bp,
+                    der_slices, 0, True, der_slices, dict(pref_counts)
+                ))
+
+            for rel_p, d, mod, bp, slices_val, orig_val, has_der, der_slices, der_series in folders_to_sync:
                 full_p = os.path.normpath(os.path.join(base_dir, rel_p))
-                if os.path.exists(full_p):
-                    try:
-                        mtime = os.path.getmtime(full_p)
-                    except Exception:
-                        mtime = 0.0
-
-                    der_series = dict(d.get('derived_series') or {})
-                    if rel_p in derived_map:
-                        der_series.update(derived_map[rel_p])
-
-                    has_der = bool(d.get('has_derived', False) or der_series)
-                    der_slices = int(d.get('derived_slices', 0))
-                    if not der_slices and der_series:
-                        der_slices = sum(der_series.values())
-
-                    cache_data[full_p] = {
-                        'patient_id': d.get('patient_id', ''),
-                        'patient_name': d.get('patient_name', ''),
-                        'modality': d.get('modality', 'CT'),
-                        'study_datetime': d.get('study_datetime'),
-                        'body_part': d.get('body_part', 'Unknown'),
-                        'folder_datetime': d.get('folder_datetime'),
-                        'str': d.get('str', 0),
-                        'rtd': d.get('rtd', 0),
-                        'rtp': d.get('rtp', 0),
-                        'slices': d.get('slices', 0),
-                        'has_derived': has_der,
-                        'derived_slices': der_slices,
-                        'derived_series': der_series,
-                        'mtime': mtime
-                    }
+                if not os.path.exists(full_p):
+                    continue
+                try:
+                    mtime = os.path.getmtime(full_p)
+                except Exception:
+                    mtime = 0.0
+                cache_data[full_p] = {
+                    'patient_id': d.get('patient_id', ''),
+                    'patient_name': d.get('patient_name', ''),
+                    'modality': mod,
+                    'study_datetime': d.get('study_datetime'),
+                    'body_part': bp,
+                    'folder_datetime': d.get('folder_datetime'),
+                    'str': d.get('str', 0),
+                    'rtd': d.get('rtd', 0),
+                    'rtp': d.get('rtp', 0),
+                    'slices': slices_val,
+                    'orig_slices': orig_val,
+                    'has_derived': has_der,
+                    'derived_slices': der_slices,
+                    'derived_series': der_series,
+                    'mtime': mtime
+                }
             save_fn(cache_data)
         except Exception:
             pass

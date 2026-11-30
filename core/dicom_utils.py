@@ -253,6 +253,85 @@ def parse_derived_prefix(filename: str) -> Tuple[str, str]:
     return "DERIVED", "Postprocessed"
 
 
+def emit_study_entries(
+    patient_data: dict,
+    rel_path: str,
+    base_entry: dict,
+    orig_slices: int,
+    has_derived: bool,
+    derived_slices: int,
+    derived_series: dict | None,
+) -> None:
+    """Populate table dict entries for a study folder without duplicating derived-only series."""
+    orig_count = max(0, int(orig_slices or 0))
+    der_map = {k: int(v) for k, v in (derived_series or {}).items() if int(v) > 0}
+    der_total = sum(der_map.values()) if der_map else max(0, int(derived_slices or 0))
+    has_der = bool(der_map) or (bool(has_derived) and der_total > 0)
+
+    base_mod = str(base_entry.get('modality', 'CT'))
+    base_bp = str(base_entry.get('body_part', 'Unknown'))
+    if base_bp.endswith(' (Derived)'):
+        base_bp = base_bp[:-len(' (Derived)')] or 'Unknown'
+
+    s_dt = base_entry['study_datetime']
+    f_dt = base_entry['folder_datetime']
+    str_val = int(base_entry.get('str', 0))
+    rtd_val = int(base_entry.get('rtd', 0))
+    rtp_val = int(base_entry.get('rtp', 0))
+
+    derived_only = (orig_count == 0 and has_der)
+    if not derived_only:
+        patient_data[rel_path] = {
+            'patient_id': str(base_entry.get('patient_id', '')),
+            'patient_name': str(base_entry.get('patient_name', '')),
+            'modality': base_mod,
+            'study_datetime': s_dt,
+            'body_part': base_bp,
+            'folder_datetime': f_dt,
+            'str': str_val,
+            'rtd': rtd_val,
+            'rtp': rtp_val,
+            'slices': orig_count,
+            'orig_slices': orig_count,
+            'folder_name': rel_path,
+            'has_derived': has_der,
+            'derived_slices': der_total,
+            'derived_series': dict(der_map),
+        }
+
+    if not has_der:
+        return
+
+    series_items = list(der_map.items()) if der_map else [('DERIVED', der_total)]
+    for pref, count in series_items:
+        if count <= 0:
+            continue
+        algo_title = DERIVED_PREFIX_TITLES.get(pref, "Postprocessed") if der_map else "Postprocessed"
+        key_suffix = f" [DERIVED_{pref}]" if der_map else " [DERIVED]"
+        modality_label = f"[D] {algo_title}" if der_map else f"[D] {base_mod}"
+        patient_data[f"{rel_path}{key_suffix}"] = {
+            'patient_id': str(base_entry.get('patient_id', '')),
+            'patient_name': str(base_entry.get('patient_name', '')),
+            'derived_name': f"  ↳ [Derived] {algo_title}",
+            'derived_title': algo_title,
+            'derived_prefix': pref,
+            'modality': modality_label,
+            'base_modality': base_mod,
+            'study_datetime': s_dt,
+            'body_part': f"{base_bp} (Derived)",
+            'base_body_part': base_bp,
+            'folder_datetime': f_dt,
+            'str': str_val,
+            'rtd': rtd_val,
+            'rtp': rtp_val,
+            'slices': count,
+            'orig_slices': orig_count,
+            'folder_name': rel_path,
+            'is_derived': True,
+            'derived_only': derived_only,
+        }
+
+
 def load_ct_cache_as_patient_dict(ct_images_dir, scan_rtd=False, scan_rtp=False):
     """
     Быстро восстанавливает словарь пациентов КТ из кэша для мгновенного
@@ -296,63 +375,28 @@ def load_ct_cache_as_patient_dict(ct_images_dir, scan_rtd=False, scan_rtp=False)
 
             has_derived = cached_item.get('has_derived', False)
             derived_slices = int(cached_item.get('derived_slices', 0))
-            patient_data[rel_path] = {
-                'patient_id': str(cached_item.get('patient_id', os.path.basename(root))),
-                'patient_name': str(cached_item.get('patient_name', os.path.basename(root))),
-                'modality': str(cached_item.get('modality', 'CT')),
-                'study_datetime': s_dt,
-                'body_part': str(cached_item.get('body_part', 'Unknown')),
-                'folder_datetime': f_dt,
-                'str': int(cached_item.get('str', 0)),
-                'rtd': rtd_val,
-                'rtp': rtp_val,
-                'slices': int(cached_item.get('slices', 0)),
-                'folder_name': rel_path,
-                'has_derived': has_derived,
-                'derived_slices': derived_slices,
-                'derived_series': dict(cached_item.get('derived_series') or {})
-            }
-            der_series_map = cached_item.get('derived_series')
-            if der_series_map and isinstance(der_series_map, dict):
-                for pref, count in der_series_map.items():
-                    if count <= 0:
-                        continue
-                    algo_title = DERIVED_PREFIX_TITLES.get(pref, "Postprocessed")
-                    patient_data[f"{rel_path} [DERIVED_{pref}]"] = {
-                        'patient_id': patient_data[rel_path]['patient_id'],
-                        'patient_name': patient_data[rel_path]['patient_name'],
-                        'derived_name': f"  ↳ [Derived] {algo_title}",
-                        'derived_title': algo_title,
-                        'derived_prefix': pref,
-                        'modality': f"[D] {algo_title}",
-                        'study_datetime': s_dt,
-                        'body_part': f"{patient_data[rel_path]['body_part']} (Derived)",
-                        'folder_datetime': f_dt,
-                        'str': patient_data[rel_path]['str'],
-                        'rtd': rtd_val,
-                        'rtp': rtp_val,
-                        'slices': count,
-                        'folder_name': rel_path,
-                        'is_derived': True
-                    }
-            elif has_derived and derived_slices > 0:
-                patient_data[f"{rel_path} [DERIVED]"] = {
-                    'patient_id': patient_data[rel_path]['patient_id'],
-                    'patient_name': patient_data[rel_path]['patient_name'],
-                    'derived_name': "  ↳ [Derived] Postprocessed",
-                    'derived_title': "Postprocessed",
-                    'derived_prefix': "DERIVED",
-                    'modality': f"[D] {patient_data[rel_path]['modality']}",
+            orig_slices = cached_item.get('orig_slices')
+            if orig_slices is None:
+                orig_slices = int(cached_item.get('slices', 0))
+            emit_study_entries(
+                patient_data,
+                rel_path,
+                {
+                    'patient_id': str(cached_item.get('patient_id', os.path.basename(root))),
+                    'patient_name': str(cached_item.get('patient_name', os.path.basename(root))),
+                    'modality': str(cached_item.get('modality', 'CT')),
                     'study_datetime': s_dt,
-                    'body_part': f"{patient_data[rel_path]['body_part']} (Derived)",
+                    'body_part': str(cached_item.get('body_part', 'Unknown')),
                     'folder_datetime': f_dt,
-                    'str': patient_data[rel_path]['str'],
+                    'str': int(cached_item.get('str', 0)),
                     'rtd': rtd_val,
                     'rtp': rtp_val,
-                    'slices': derived_slices,
-                    'folder_name': rel_path,
-                    'is_derived': True
-                }
+                },
+                orig_slices=int(orig_slices),
+                has_derived=has_derived,
+                derived_slices=derived_slices,
+                derived_series=cached_item.get('derived_series'),
+            )
         except Exception:
             continue
     return patient_data
@@ -389,7 +433,7 @@ def collect_patient_studies(patient_dir, ct_images_dir, output_field=None, clean
         # Проверка актуальности кэша по mtime
         if cache is not None:
             cached_item = cache.get(root)
-            if cached_item and cached_item.get('mtime') == mtime and 'derived_series' in cached_item:
+            if cached_item and cached_item.get('mtime') == mtime and 'derived_series' in cached_item and 'orig_slices' in cached_item:
                 s_dt = cached_item.get('study_datetime')
                 if isinstance(s_dt, str):
                     try:
@@ -438,63 +482,26 @@ def collect_patient_studies(patient_dir, ct_images_dir, output_field=None, clean
 
                 has_derived = cached_item.get('has_derived', False)
                 derived_slices = int(cached_item.get('derived_slices', 0))
-                patient_data[rel_path] = {
-                    'patient_id': str(cached_item.get('patient_id', os.path.basename(root))),
-                    'patient_name': str(cached_item.get('patient_name', os.path.basename(root))),
-                    'modality': str(cached_item.get('modality', 'CT')),
-                    'study_datetime': s_dt,
-                    'body_part': str(cached_item.get('body_part', 'Unknown')),
-                    'folder_datetime': f_dt,
-                    'str': str_val,
-                    'rtd': rtd_val,
-                    'rtp': rtp_val,
-                    'slices': int(cached_item.get('slices', 0)),
-                    'folder_name': rel_path,
-                    'has_derived': has_derived,
-                    'derived_slices': derived_slices,
-                    'derived_series': dict(cached_item.get('derived_series') or {})
-                }
-                der_series_map = cached_item.get('derived_series')
-                if der_series_map and isinstance(der_series_map, dict):
-                    for pref, count in der_series_map.items():
-                        if count <= 0:
-                            continue
-                        algo_title = DERIVED_PREFIX_TITLES.get(pref, "Postprocessed")
-                        patient_data[f"{rel_path} [DERIVED_{pref}]"] = {
-                            'patient_id': patient_data[rel_path]['patient_id'],
-                            'patient_name': patient_data[rel_path]['patient_name'],
-                            'derived_name': f"  ↳ [Derived] {algo_title}",
-                            'derived_title': algo_title,
-                            'derived_prefix': pref,
-                            'modality': f"[D] {algo_title}",
-                            'study_datetime': s_dt,
-                            'body_part': f"{patient_data[rel_path]['body_part']} (Derived)",
-                            'folder_datetime': f_dt,
-                            'str': str_val,
-                            'rtd': rtd_val,
-                            'rtp': rtp_val,
-                            'slices': count,
-                            'folder_name': rel_path,
-                            'is_derived': True
-                        }
-                elif has_derived and derived_slices > 0:
-                    patient_data[f"{rel_path} [DERIVED]"] = {
-                        'patient_id': patient_data[rel_path]['patient_id'],
-                        'patient_name': patient_data[rel_path]['patient_name'],
-                        'derived_name': "  ↳ [Derived] Postprocessed",
-                        'derived_title': "Postprocessed",
-                        'derived_prefix': "DERIVED",
-                        'modality': f"[D] {patient_data[rel_path]['modality']}",
+                orig_slices = int(cached_item.get('orig_slices', cached_item.get('slices', 0)))
+                emit_study_entries(
+                    patient_data,
+                    rel_path,
+                    {
+                        'patient_id': str(cached_item.get('patient_id', os.path.basename(root))),
+                        'patient_name': str(cached_item.get('patient_name', os.path.basename(root))),
+                        'modality': str(cached_item.get('modality', 'CT')),
                         'study_datetime': s_dt,
-                        'body_part': f"{patient_data[rel_path]['body_part']} (Derived)",
+                        'body_part': str(cached_item.get('body_part', 'Unknown')),
                         'folder_datetime': f_dt,
                         'str': str_val,
                         'rtd': rtd_val,
                         'rtp': rtp_val,
-                        'slices': derived_slices,
-                        'folder_name': rel_path,
-                        'is_derived': True
-                    }
+                    },
+                    orig_slices=orig_slices,
+                    has_derived=has_derived,
+                    derived_slices=derived_slices,
+                    derived_series=cached_item.get('derived_series'),
+                )
                 continue
 
         orig_ct_files = []
@@ -617,39 +624,25 @@ def collect_patient_studies(patient_dir, ct_images_dir, output_field=None, clean
             study_entry['rtp'] = len(rtp_files) if scan_rtp else 0
 
             has_der = bool(derived_groups)
+            orig_slices = len(orig_ct_files)
             der_slices_total = sum(len(fl) for fl in derived_groups.values())
-            study_entry['has_derived'] = has_der
-            study_entry['derived_slices'] = der_slices_total
-            study_entry['derived_series'] = {pref: len(fl) for pref, fl in derived_groups.items()}
-            study_entry['slices'] = len(orig_ct_files) if orig_ct_files else der_slices_total
+            der_series_map = {pref: len(fl) for pref, fl in derived_groups.items()}
+            slices_cnt = orig_slices if orig_slices > 0 else der_slices_total
 
             if is_cleanup_on and len(str_files) > 1:
                 delete_redundant_str(root, output_field)
                 str_files = [f for f in os.listdir(root) if classify_dicom_file(f, os.path.join(root, f)) == 'RTSTRUCT']
                 study_entry['str'] = len(str_files)
 
-            patient_data[rel_path] = study_entry
-
-            if has_der and orig_ct_files:
-                for pref, flist in derived_groups.items():
-                    algo_title = DERIVED_PREFIX_TITLES.get(pref, "Postprocessed")
-                    patient_data[f"{rel_path} [DERIVED_{pref}]"] = {
-                        'patient_id': study_entry['patient_id'],
-                        'patient_name': study_entry['patient_name'],
-                        'derived_name': f"  ↳ [Derived] {algo_title}",
-                        'derived_title': algo_title,
-                        'derived_prefix': pref,
-                        'modality': f"[D] {algo_title}",
-                        'study_datetime': study_entry['study_datetime'],
-                        'body_part': f"{study_entry['body_part']} (Derived)",
-                        'folder_datetime': study_entry['folder_datetime'],
-                        'str': study_entry['str'],
-                        'rtd': study_entry['rtd'],
-                        'rtp': study_entry['rtp'],
-                        'slices': len(flist),
-                        'folder_name': rel_path,
-                        'is_derived': True
-                    }
+            emit_study_entries(
+                patient_data,
+                rel_path,
+                study_entry,
+                orig_slices=orig_slices,
+                has_derived=has_der,
+                derived_slices=der_slices_total,
+                derived_series=der_series_map,
+            )
 
             if cache is not None:
                 prev_entry = cache.get(root, {})
@@ -665,10 +658,11 @@ def collect_patient_studies(patient_dir, ct_images_dir, output_field=None, clean
                     'rtd_scanned': scan_rtd or prev_entry.get('rtd_scanned', False),
                     'rtp': len(rtp_files) if scan_rtp else prev_entry.get('rtp', 0),
                     'rtp_scanned': scan_rtp or prev_entry.get('rtp_scanned', False),
-                    'slices': study_entry['slices'],
+                    'slices': slices_cnt,
+                    'orig_slices': orig_slices,
                     'has_derived': has_der,
                     'derived_slices': der_slices_total,
-                    'derived_series': {pref: len(fl) for pref, fl in derived_groups.items()},
+                    'derived_series': der_series_map,
                     'mtime': mtime
                 }
 
