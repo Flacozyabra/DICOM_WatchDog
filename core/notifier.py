@@ -113,7 +113,9 @@ def get_voices_from_registry():
     if sys.platform != "win32":
         return []
     import winreg
-    voices = []
+    primary_voices = []
+    onecore_voices = []
+    seen_voices = set()
     reg_paths = [
         (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Speech\Voices\Tokens"),
         (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Speech\Voices\Tokens"),
@@ -171,11 +173,18 @@ def get_voices_from_registry():
 
                         for t_path in sub_tokens:
                             clean = _query_token_name(root, t_path, flag)
-                            if clean and clean not in voices:
-                                voices.append(clean)
+                            if clean and clean not in seen_voices:
+                                seen_voices.add(clean)
+                                # Prefer native Desktop/SAPI5 tokens (TTS_MS_*, RHVoice, etc.) over
+                                # unlocked OneCore duplicates (MSTTS_*) that follow earlier alphabetically.
+                                leaf_name = t_path.rsplit("\\", 1)[-1].upper()
+                                if leaf_name.startswith("MSTTS_"):
+                                    onecore_voices.append(clean)
+                                else:
+                                    primary_voices.append(clean)
             except Exception:
                 pass
-    return list(dict.fromkeys(voices))
+    return primary_voices + onecore_voices
 
 
 def format_voice_name(voice_raw):
@@ -326,7 +335,14 @@ def speak_sapi_tts(sound_setting: str, text_to_speak: str, vol_int: int) -> None
     import base64
     from core.config_utils import get_app_data_dir
 
+    from xml.sax.saxutils import escape as xml_escape
+
+    vol_int = max(0, min(100, int(vol_int)))
+    if vol_int <= 0:
+        return
+
     ps_text = text_to_speak.replace('"', '`"').replace("'", "''")
+    xml_ps_text = xml_escape(text_to_speak).replace('"', '`"').replace("'", "''")
     sound_setting_escaped = sound_setting.replace('"', '`"').replace("'", "''")
     ps_code = f"""
 $speech = New-Object -ComObject SAPI.SpVoice
@@ -367,12 +383,14 @@ if ($voice) {{
     $speech.Voice = $voice
 }}
 
-$speech.Volume = {vol_int}
+# Keep SpVoice.Volume at 100 so XML <volume level="..."> is not applied multiplicatively twice.
+$speech.Volume = 100
 try {{
-    $speech.Speak('<silence msec="400"/><volume level="{vol_int}">{ps_text}</volume>', 8)
+    $speech.Speak('<silence msec="400"/><volume level="{vol_int}">{xml_ps_text}</volume>', 8) | Out-Null
 }} catch {{
     try {{
-        $speech.Speak('{ps_text}', 0)
+        $speech.Volume = {vol_int}
+        $speech.Speak('{ps_text}', 0) | Out-Null
     }} catch {{}}
 }}
 """
