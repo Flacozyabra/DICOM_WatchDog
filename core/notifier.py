@@ -128,53 +128,51 @@ def get_voices_from_registry():
     if hasattr(winreg, 'KEY_WOW64_64KEY'):
         flags.append(winreg.KEY_READ | winreg.KEY_WOW64_64KEY)
 
+    def _query_token_name(root_key, token_key_path, access_flag):
+        name = None
+        try:
+            with winreg.OpenKey(root_key, token_key_path, 0, access_flag) as t_key:
+                for val_name in ("", "419"):
+                    try:
+                        val, _ = winreg.QueryValueEx(t_key, val_name)
+                        if val and isinstance(val, str) and val.strip():
+                            return val.strip()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            with winreg.OpenKey(root_key, f"{token_key_path}\\Attributes", 0, access_flag) as attr_key:
+                val, _ = winreg.QueryValueEx(attr_key, "Name")
+                if val and isinstance(val, str) and val.strip():
+                    return val.strip()
+        except Exception:
+            pass
+        return name
+
     for root, rel_path in reg_paths:
         for flag in flags:
             try:
-                key = winreg.OpenKey(root, rel_path, 0, flag)
-                count = winreg.QueryInfoKey(key)[0]
-                for i in range(count):
-                    token_name = winreg.EnumKey(key, i)
-                    token_path = f"{rel_path}\\{token_name}"
-                    
-                    sub_tokens = [token_path]
-                    try:
-                        sub_k = winreg.OpenKey(root, token_path, 0, flag)
-                        sub_count = winreg.QueryInfoKey(sub_k)[0]
-                        for j in range(sub_count):
-                            child_name = winreg.EnumKey(sub_k, j)
-                            sub_tokens.append(f"{token_path}\\{child_name}")
-                        winreg.CloseKey(sub_k)
-                    except Exception:
-                        pass
+                with winreg.OpenKey(root, rel_path, 0, flag) as key:
+                    count = winreg.QueryInfoKey(key)[0]
+                    for i in range(count):
+                        token_name = winreg.EnumKey(key, i)
+                        token_path = f"{rel_path}\\{token_name}"
 
-                    for t_path in sub_tokens:
-                        name = None
+                        sub_tokens = [token_path]
                         try:
-                            attr_key = winreg.OpenKey(root, f"{t_path}\\Attributes", 0, flag)
-                            name, _ = winreg.QueryValueEx(attr_key, "Name")
-                            winreg.CloseKey(attr_key)
+                            with winreg.OpenKey(root, token_path, 0, flag) as sub_k:
+                                sub_count = winreg.QueryInfoKey(sub_k)[0]
+                                for j in range(sub_count):
+                                    child_name = winreg.EnumKey(sub_k, j)
+                                    sub_tokens.append(f"{token_path}\\{child_name}")
                         except Exception:
                             pass
-                        if not name:
-                            try:
-                                t_key = winreg.OpenKey(root, t_path, 0, flag)
-                                name, _ = winreg.QueryValueEx(t_key, "")
-                                winreg.CloseKey(t_key)
-                            except Exception:
-                                pass
-                        if not name:
-                            try:
-                                t_key = winreg.OpenKey(root, t_path, 0, flag)
-                                name, _ = winreg.QueryValueEx(t_key, "419")
-                                winreg.CloseKey(t_key)
-                            except Exception:
-                                pass
-                        if name and isinstance(name, str):
-                            clean = name.strip()
+
+                        for t_path in sub_tokens:
+                            clean = _query_token_name(root, t_path, flag)
                             if clean and clean not in voices:
                                 voices.append(clean)
-                winreg.CloseKey(key)
             except Exception:
                 pass
     return list(dict.fromkeys(voices))
@@ -193,10 +191,16 @@ def format_voice_name(voice_raw):
         return " ".join(name.split())
 
 
-def get_installed_sapi_voices():
-    """Возвращает уникальный список установленных голосов Windows SAPI5 и RHVoice."""
-    if sys.platform != "win32":
-        return []
+_SAPI_VOICES_CACHE = None
+
+
+def invalidate_sapi_voices_cache():
+    """Сбрасывает кэш списка системных голосов SAPI5/RHVoice."""
+    global _SAPI_VOICES_CACHE
+    _SAPI_VOICES_CACHE = None
+
+
+def _get_voices_via_powershell():
     import subprocess
     import base64
     from core.config_utils import get_app_data_dir
@@ -240,9 +244,22 @@ foreach ($v in $speech.GetVoices()) {
                 ps_voices.append(line_str)
     except Exception:
         pass
+    return ps_voices
 
-    raw_list = ps_voices if ps_voices else get_voices_from_registry()
-    
+
+def get_installed_sapi_voices(force_refresh=False):
+    """Возвращает уникальный список установленных голосов Windows SAPI5 и RHVoice (быстро через реестр + кэш)."""
+    global _SAPI_VOICES_CACHE
+    if sys.platform != "win32":
+        return []
+    if not force_refresh and _SAPI_VOICES_CACHE is not None:
+        return list(_SAPI_VOICES_CACHE)
+
+    # Чтение из реестра занимает ~5-10 мс без запуска PowerShell; PS используется только как фолбэк.
+    raw_list = get_voices_from_registry()
+    if not raw_list:
+        raw_list = _get_voices_via_powershell()
+
     for rh_v in get_rhvoice_from_disk():
         if not any(rh_v.lower() == x.strip().lower() or rh_v.lower() in x.strip().lower() for x in raw_list):
             raw_list.append(rh_v)
@@ -257,7 +274,8 @@ foreach ($v in $speech.GetVoices()) {
         if fmt and fmt not in seen_formatted:
             seen_formatted.add(fmt)
             unique_voices.append(clean_v)
-            
+
+    _SAPI_VOICES_CACHE = list(unique_voices)
     return unique_voices
 
 

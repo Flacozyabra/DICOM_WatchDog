@@ -11,6 +11,7 @@ from core.config_utils import get_config_path, get_app_data_dir, VERSION
 from core.locale_utils import tr_ui, set_current_langs
 from core.notifier import (
     get_installed_sapi_voices as get_system_voices,
+    invalidate_sapi_voices_cache,
     format_voice_name,
     get_perceptual_volume,
     preprocess_tts_text,
@@ -703,6 +704,7 @@ Copy-VoiceTokens $src $dst32
                 tr_ui("dlg_ping_success_title"),
                 tr_ui("msg_voices_unlock_initiated")
             )
+            invalidate_sapi_voices_cache()
             self.btn_unlock_voices.setVisible(False)
         except Exception as e:
             print("Error unlocking voices:", e)
