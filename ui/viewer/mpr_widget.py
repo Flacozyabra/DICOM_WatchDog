@@ -50,7 +50,7 @@ BTN_RIGHT = Qt.MouseButton.RightButton if hasattr(Qt, "MouseButton") else Qt.Rig
 PEN_SOLID = Qt.PenStyle.SolidLine if hasattr(Qt, "PenStyle") else Qt.SolidLine
 PEN_DASH = Qt.PenStyle.DashLine if hasattr(Qt, "PenStyle") else Qt.DashLine
 NO_BRUSH = Qt.BrushStyle.NoBrush if hasattr(Qt, "BrushStyle") else Qt.NoBrush
-CAP_ROUND = Qt.PenCapStyle.RoundCap if hasattr(Qt, "PenCapStyle") else Qt.RoundCap
+CAP_SQUARE = Qt.PenCapStyle.SquareCap if hasattr(Qt, "PenCapStyle") else Qt.SquareCap
 JOIN_ROUND = Qt.PenJoinStyle.RoundJoin if hasattr(Qt, "PenJoinStyle") else Qt.RoundJoin
 RENDER_SMOOTH = (
     QPainter.RenderHint.SmoothPixmapTransform
@@ -771,6 +771,7 @@ class MprSliceWidget(QWidget):
         self._mouse_start_rad = 0.0
         self._coord_buf: np.ndarray | None = None
         self._idx_cache: dict = {}
+        self._lin_cache: dict = {}
         self._dragging_axis = None  # None, "horizontal", "vertical", "both"
         self._handle_h_left = QRectF()
         self._handle_h_right = QRectF()
@@ -1079,7 +1080,10 @@ class MprSliceWidget(QWidget):
 
         span_x_full_mm = max(1e-3, abs(du_dnx))
         span_y_full_mm = max(1e-3, abs(dv_dny))
-        step_mm = max(1.0, min(c_dx, c_dy, c_dz))
+        is_draft_contours = bool(getattr(self, "_slice_is_draft", False))
+        grid_cap = 80 if is_draft_contours else 192
+        base_step_mm = max(1.0, min(c_dx, c_dy, c_dz))
+        step_mm = base_step_mm * (192.0 / grid_cap) if is_draft_contours else base_step_mm
 
         for roi_num, roi_data in self.structures.items():
             name = roi_data.get("name", "")
@@ -1145,8 +1149,8 @@ class MprSliceWidget(QWidget):
                         ny1 = min(1.0, float(ny_vals.max()))
 
                         if nx1 > nx0 and ny1 > ny0:
-                            gw = max(16, min(192, int(math.ceil(span_x_full_mm * (nx1 - nx0) / step_mm)) + 2))
-                            gh = max(16, min(192, int(math.ceil(span_y_full_mm * (ny1 - ny0) / step_mm)) + 2))
+                            gw = max(16, min(grid_cap, int(math.ceil(span_x_full_mm * (nx1 - nx0) / step_mm)) + 2))
+                            gh = max(16, min(grid_cap, int(math.ceil(span_y_full_mm * (ny1 - ny0) / step_mm)) + 2))
 
                             nx_vec = np.linspace(nx0, nx1, gw, dtype=np.float32)
                             ny_vec = np.linspace(ny0, ny1, gh, dtype=np.float32)
@@ -1205,7 +1209,7 @@ class MprSliceWidget(QWidget):
 
         painter.save()
         painter.setClipRect(self._target_rect)
-        painter.setRenderHint(RENDER_AA, True)
+        painter.setRenderHint(RENDER_AA, not bool(getattr(self, "_slice_is_draft", False)))
 
         painter.save()
         painter.translate(draw_x, draw_y)
@@ -1213,7 +1217,7 @@ class MprSliceWidget(QWidget):
         for color, lines, path, _ in self._cached_contour_drawables:
             if not lines and path.isEmpty():
                 continue
-            pen = QPen(color, 2.0, PEN_SOLID, CAP_ROUND, JOIN_ROUND)
+            pen = QPen(color, 2.0, PEN_SOLID, CAP_SQUARE, JOIN_ROUND)
             pen.setCosmetic(True)
             painter.setPen(pen)
             painter.setBrush(NO_BRUSH)
@@ -1385,6 +1389,22 @@ class MprSliceWidget(QWidget):
             self._idx_cache[length] = vec
         return vec
 
+    @staticmethod
+    def _draft_dim(full_dim: int, draft: bool) -> int:
+        if draft and full_dim > 32:
+            return max(32, (full_dim + 1) // 2)
+        return full_dim
+
+    def _get_sampled_vector(self, length: int, count: int) -> np.ndarray:
+        if count == length:
+            return self._get_index_vector(length)
+        key = (int(length), int(count))
+        vec = self._lin_cache.get(key)
+        if vec is None:
+            vec = np.linspace(0.0, float(length - 1), int(count), dtype=np.float32)
+            self._lin_cache[key] = vec
+        return vec
+
     def _get_isotropic_z_count(self) -> int:
         if self.vol is None:
             return 1
@@ -1414,7 +1434,8 @@ class MprSliceWidget(QWidget):
             if getattr(self, "isotropic_sampling", True)
             else n_z
         )
-        if target_h > n_z:
+        target_h = self._draft_dim(target_h, draft)
+        if target_h != n_z:
             z_vec = self._get_isotropic_z_vector(n_z, target_h)
             v_1d = ((z_vec - np.float32(cur_z_val)) * np.float32(dz))[:, None]
         else:
@@ -1435,19 +1456,24 @@ class MprSliceWidget(QWidget):
         cz_rot = np.float32(c_world[2])
 
         if self.plane_type == PLANE_AXIAL:
-            h, w = rows, cols
-            u_1d = ((self._get_index_vector(cols) - np.float32(cur_x_val)) * np.float32(dx))[None, :]
-            v_1d = ((self._get_index_vector(rows) - np.float32(cur_y_val)) * np.float32(dy))[:, None]
+            h = self._draft_dim(rows, draft)
+            w = self._draft_dim(cols, draft)
+            x_vec = self._get_sampled_vector(cols, w)
+            y_vec = self._get_sampled_vector(rows, h)
+            u_1d = ((x_vec - np.float32(cur_x_val)) * np.float32(dx))[None, :]
+            v_1d = ((y_vec - np.float32(cur_y_val)) * np.float32(dy))[:, None]
             col_a, col_b = 0, 1
         elif self.plane_type == PLANE_CORONAL:
             h, v_1d = self._build_vertical_z_offsets(n_z, cur_z_val, dz, draft)
-            w = cols
-            u_1d = ((self._get_index_vector(cols) - np.float32(cur_x_val)) * np.float32(dx))[None, :]
+            w = self._draft_dim(cols, draft)
+            x_vec = self._get_sampled_vector(cols, w)
+            u_1d = ((x_vec - np.float32(cur_x_val)) * np.float32(dx))[None, :]
             col_a, col_b = 0, 2
         else:  # PLANE_SAGITTAL (Eclipse convention: Posterior left, Anterior right)
             h, v_1d = self._build_vertical_z_offsets(n_z, cur_z_val, dz, draft)
-            w = rows
-            u_1d = ((np.float32(rows - 1.0 - cur_y_val) - self._get_index_vector(rows)) * np.float32(dy))[None, :]
+            w = self._draft_dim(rows, draft)
+            y_vec = self._get_sampled_vector(rows, w)
+            u_1d = ((np.float32(rows - 1.0 - cur_y_val) - y_vec) * np.float32(dy))[None, :]
             col_a, col_b = 1, 2
 
         if self._coord_buf is None or self._coord_buf.shape != (3, h, w):
