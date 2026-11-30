@@ -42,6 +42,9 @@ from core.postprocessing import (
     PostprocessingRunner, ALGORITHM_ALIGNED, ALGORITHM_MAR_V9,
     resolve_soft_tissue_algorithm, clean_series_desc
 )
+from core.postprocessing.aligned import (
+    compute_rotation_matrix_deg, parse_align_transform_from_dicom
+)
 
 
 class DicomViewerPanel(QWidget):
@@ -746,6 +749,7 @@ class DicomViewerPanel(QWidget):
 
         self.viewer.rebuild_contour_index()
         self.viewer.update()
+        self._sync_mpr_structures()
 
     def on_structure_item_changed(self, item: QListWidgetItem) -> None:
         name = item.text()
@@ -764,6 +768,7 @@ class DicomViewerPanel(QWidget):
 
         self.viewer.rebuild_contour_index()
         self.viewer.update()
+        self._sync_mpr_structures()
 
     def apply_structures(self, parsed: dict) -> None:
         self.viewer.structures.clear()
@@ -789,6 +794,7 @@ class DicomViewerPanel(QWidget):
         self.list_structures.blockSignals(False)
         self.viewer.rebuild_contour_index()
         self.viewer.update()
+        self._sync_mpr_structures()
 
     def on_structure_file_changed(self, index: int) -> None:
         if self.struct_worker is not None and self.struct_worker.isRunning():
@@ -804,6 +810,7 @@ class DicomViewerPanel(QWidget):
         self.list_structures.clear()
         self.list_structures.blockSignals(False)
         self.viewer.update()
+        self._sync_mpr_structures()
         
         if index >= 0:
             sf_path = self.cb_structures.itemData(index)
@@ -1643,6 +1650,71 @@ class DicomViewerPanel(QWidget):
             self.viewer.show_drr = False
         self.viewer.update()
 
+    def _resolve_derived_align_transform(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        if not self._is_derived_aligned_series():
+            return None, None
+
+        uid = getattr(self, "current_derived_uid", "")
+        s_info = (getattr(self, "all_derived_series", None) or {}).get(uid)
+        if isinstance(s_info, dict):
+            cached = s_info.get("align_transform")
+            if cached is not None:
+                return cached
+            angles = s_info.get("align_angles")
+            origin_mm = s_info.get("align_origin_mm")
+            if angles is not None and len(angles) >= 3 and origin_mm is not None and len(origin_mm) >= 3:
+                res = (
+                    compute_rotation_matrix_deg(angles[0], angles[1], angles[2]),
+                    np.array(origin_mm, dtype=np.float64),
+                )
+                s_info["align_transform"] = res
+                return res
+
+        if getattr(self, "derived_files", None):
+            first_fp = self.derived_files[0][0] if isinstance(self.derived_files[0], tuple) else self.derived_files[0]
+            parsed_tf = parse_align_transform_from_dicom(first_fp)
+            if parsed_tf is not None:
+                if isinstance(s_info, dict):
+                    s_info["align_transform"] = parsed_tf
+                return parsed_tf
+
+        if getattr(self, "mpr_vol_orig", None) is not None and getattr(self, "mpr_spacing_orig", None) is not None:
+            det = detect_applicator_orientation(self.mpr_vol_orig, self.mpr_spacing_orig)
+            if det and "float_cur" in det:
+                dy, dx, dz = self.mpr_spacing_orig
+                fc = det["float_cur"]
+                pivot_mm = np.array([float(fc[0]) * dx, float(fc[1]) * dy, float(fc[2]) * dz], dtype=np.float64)
+                R = compute_rotation_matrix_deg(det["rot_x"], det["rot_y"], det["rot_z"])
+                origin = pivot_mm - R @ pivot_mm
+                res = (R, origin)
+                if isinstance(s_info, dict):
+                    s_info["align_transform"] = res
+                return res
+
+        return None, None
+
+    def _sync_mpr_structures(self) -> None:
+        if not hasattr(self, "viewer") or self.viewer is None:
+            return
+        structures = getattr(self.viewer, "structures", {}) or {}
+        enabled = getattr(self.viewer, "enabled_structures", set()) or set()
+        show_globally = bool(getattr(self.viewer, "show_structures_globally", True))
+
+        shared_cache = None
+        mpr_orig = getattr(self, "mpr_container", None)
+        if mpr_orig is not None:
+            shared_cache = mpr_orig.set_structures(structures, enabled, show_globally)
+
+        mpr_der = getattr(self, "mpr_container_derived", None)
+        if mpr_der is not None:
+            is_aligned = self._is_derived_aligned_series()
+            R_align, origin_align = self._resolve_derived_align_transform()
+            mpr_der.set_align_transform(R_align, origin_align)
+            if is_aligned and R_align is None:
+                mpr_der.set_structures({}, set(), False)
+            else:
+                mpr_der.set_structures(structures, enabled, show_globally, shared_cache=shared_cache)
+
     def _sync_mpr_tool_states(self) -> None:
         osd_vis = bool(getattr(self.viewer, "osd_visible", True))
         ruler_on = bool(getattr(self.viewer, "ruler_active", False))
@@ -1654,6 +1726,7 @@ class DicomViewerPanel(QWidget):
                 ctr.set_ruler_active(ruler_on)
                 ctr.set_hu_active(hu_on)
                 ctr.set_window_params(self.window_width, self.window_center)
+        self._sync_mpr_structures()
 
     def toggle_osd(self) -> None:
         new_visible = not self.viewer.osd_visible
@@ -2306,7 +2379,9 @@ class DicomViewerPanel(QWidget):
         desc: str = "Aligned CT",
         target_mode: str = "original",
         initial_cursor: list[float] | tuple[float, float, float] | None = None,
-        reset_orig_rotation: bool = False
+        reset_orig_rotation: bool = False,
+        align_angles: tuple[float, float, float] | list[float] | None = None,
+        align_origin_mm: list[float] | tuple[float, float, float] | None = None,
     ) -> None:
         """Register a newly generated derived series and switch view mode without altering MPR state."""
         if not files:
@@ -2316,10 +2391,14 @@ class DicomViewerPanel(QWidget):
         if not hasattr(self, "all_derived_series") or self.all_derived_series is None:
             self.all_derived_series = {}
         uid_key = series_uid or f"aligned_{len(self.all_derived_series) + 1}"
-        self.all_derived_series[uid_key] = {
+        entry_info = {
             "files": der_tuples,
             "desc": cleaned_desc
         }
+        if align_angles is not None and align_origin_mm is not None:
+            entry_info["align_angles"] = tuple(float(x) for x in align_angles[:3])
+            entry_info["align_origin_mm"] = [float(x) for x in align_origin_mm[:3]]
+        self.all_derived_series[uid_key] = entry_info
         self.current_derived_uid = uid_key
         self.derived_files = der_tuples
         self.derived_series_desc = cleaned_desc
@@ -2775,6 +2854,8 @@ class DicomViewerPanel(QWidget):
         self.mpr_ipp0_derived = None
         self.mpr_spacing_derived = None
         self.mpr_spline_derived = None
+        if hasattr(self, "mpr_container_derived"):
+            self.mpr_container_derived.clear_volume()
         self._derived_initial_cursor = None
         self._last_mpr_der_xy = None
         self.pixmap_cache.clear()
@@ -3240,6 +3321,8 @@ class DicomViewerPanel(QWidget):
                 target_mode=target_view_mode,
                 initial_cursor=result.get("initial_cursor"),
                 reset_orig_rotation=(is_aligned and target_view_mode in ("original", "side_by_side")),
+                align_angles=result.get("align_angles"),
+                align_origin_mm=result.get("align_origin_mm"),
             )
             return
 
