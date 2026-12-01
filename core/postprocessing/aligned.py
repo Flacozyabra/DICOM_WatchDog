@@ -687,6 +687,60 @@ def _estimate_ovoid_plane_angle(
     return 0.5 * math.atan2(s2, c2)
 
 
+def _compute_sagittal_plane_dev_max(
+    pts_mm: np.ndarray,
+    pivot_pt_mm: np.ndarray,
+    rot_x: float,
+    rot_y: float,
+    rot_z: float,
+) -> float:
+    """Return maximum orthogonal distance (mm) of central tandem points from Sagittal plane."""
+    R = compute_rotation_matrix_deg(rot_x, rot_y, rot_z)
+    return float(np.max(np.abs((pts_mm - pivot_pt_mm) @ R[:, 0])))
+
+
+def _fit_tandem_curve_plane_angles(
+    pts_clean_mm: np.ndarray,
+    v_shaft: np.ndarray,
+    evecs_all: np.ndarray,
+) -> tuple[float, float, float] | None:
+    """
+    Compute intrinsic (rot_x, rot_y, rot_z) aligning Sagittal plane to the best-fit 2D plane
+    containing both the stem and curved tip of a bent intrauterine tandem.
+    """
+    x_ax = np.array(evecs_all[:, 0], dtype=np.float64)
+    if x_ax[0] < 0.0:
+        x_ax = -x_ax
+    z_ax = v_shaft - float(np.dot(v_shaft, x_ax)) * x_ax
+    z_norm = float(np.linalg.norm(z_ax))
+    if z_norm <= 1e-6:
+        return None
+    z_ax /= z_norm
+    if z_ax[2] < 0.0:
+        z_ax = -z_ax
+    y_ax = np.cross(z_ax, x_ax)
+    R_pl = np.column_stack([x_ax, y_ax, z_ax])
+
+    rx_pl = float(np.degrees(-math.asin(max(-1.0, min(1.0, float(R_pl[1, 2]))))))
+    cos_rx_pl = math.cos(math.radians(rx_pl))
+    ry_pl = (
+        float(np.degrees(math.asin(max(-1.0, min(1.0, float(R_pl[0, 2]) / cos_rx_pl)))))
+        if abs(cos_rx_pl) > 1e-4 else 0.0
+    )
+    rx_r, ry_r = math.radians(rx_pl), math.radians(ry_pl)
+    A_pl = (
+        np.array([[math.cos(ry_r), 0.0, math.sin(ry_r)], [0.0, 1.0, 0.0], [-math.sin(ry_r), 0.0, math.cos(ry_r)]])
+        @ np.array([[1.0, 0.0, 0.0], [0.0, math.cos(rx_r), -math.sin(rx_r)], [0.0, math.sin(rx_r), math.cos(rx_r)]])
+    )
+    Rz_pl = A_pl.T @ R_pl
+    rz_pl = float(np.degrees(math.atan2(float(Rz_pl[0, 1]), float(Rz_pl[0, 0]))))
+    while rz_pl > 90.0:
+        rz_pl -= 180.0
+    while rz_pl < -90.0:
+        rz_pl += 180.0
+    return rx_pl, ry_pl, rz_pl
+
+
 def detect_applicator_orientation(
     vol: np.ndarray,
     spacing: tuple[float, float, float]
@@ -731,10 +785,7 @@ def detect_applicator_orientation(
     z_bot_mm = float(pts_all_mm[-1, 2])
     split_z_mm = z_bot_mm + 0.60 * (z_top_mm - z_bot_mm)
 
-    tip_pts = pts_clean_mm[pts_clean_mm[:, 2] >= split_z_mm]
     shaft_pts = pts_clean_mm[pts_clean_mm[:, 2] <= split_z_mm]
-    if len(tip_pts) < 3:
-        tip_pts = pts_clean_mm[:max(2, len(pts_clean_mm) // 3)]
     if len(shaft_pts) < 3:
         shaft_pts = pts_clean_mm
 
@@ -771,20 +822,49 @@ def detect_applicator_orientation(
     ovoid_rad = _estimate_ovoid_plane_angle(
         slice_comps, mean_shaft, v_shaft, A, max_ovoid_z, dz
     )
+
+    mean_all = np.mean(pts_clean_mm, axis=0)
+    cov_all = np.cov(pts_clean_mm - mean_all, rowvar=False)
+    evals_all, evecs_all = np.linalg.eigh(cov_all)
+    is_planar_curve = (
+        float(evals_all[1]) >= 2.0
+        and float(evals_all[1]) / max(0.01, float(evals_all[0])) >= 15.0
+    )
+
     if ovoid_rad is not None:
-        rot_z = float(np.degrees(ovoid_rad))
-    else:
-        q_tip = (tip_pts - pivot_pt_mm) @ A
-        v_bend = np.mean(q_tip[:, 0:2], axis=0)
-        bend_mag = math.hypot(float(v_bend[0]), float(v_bend[1]))
-        if bend_mag > 1.8:
-            rot_z = float(np.degrees(math.atan2(float(v_bend[0]), float(v_bend[1]))))
-            while rot_z > 90.0:
-                rot_z -= 180.0
-            while rot_z < -90.0:
-                rot_z += 180.0
+        rz_ov = float(np.degrees(ovoid_rad))
+        sag_at_ov = _compute_sagittal_plane_dev_max(
+            pts_clean_mm, pivot_pt_mm, rot_x, rot_y, rz_ov
+        )
+        if sag_at_ov <= 1.5 or not is_planar_curve:
+            rot_z = rz_ov
+        else:
+            fitted = _fit_tandem_curve_plane_angles(pts_clean_mm, v_shaft, evecs_all)
+            if fitted is not None:
+                rot_x, rot_y, rot_z = fitted
+                # Nudge toward bilateral ovoids only as far as full tandem visibility stays within 0.8 mm
+                diff_deg = (rz_ov - rot_z + 90.0) % 180.0 - 90.0
+                best_rz = rot_z
+                for frac in (0.5, 0.35, 0.25, 0.15, 0.08):
+                    cand_rz = rot_z + diff_deg * frac
+                    while cand_rz > 90.0:
+                        cand_rz -= 180.0
+                    while cand_rz < -90.0:
+                        cand_rz += 180.0
+                    if _compute_sagittal_plane_dev_max(pts_clean_mm, pivot_pt_mm, rot_x, rot_y, cand_rz) <= 0.8:
+                        best_rz = cand_rz
+                        break
+                rot_z = best_rz
+            else:
+                rot_z = rz_ov
+    elif is_planar_curve:
+        fitted = _fit_tandem_curve_plane_angles(pts_clean_mm, v_shaft, evecs_all)
+        if fitted is not None:
+            rot_x, rot_y, rot_z = fitted
         else:
             rot_z = 0.0
+    else:
+        rot_z = 0.0
 
     return {
         "cur_x": cur_x,
