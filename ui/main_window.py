@@ -2084,20 +2084,9 @@ class MainWindow(QMainWindow):
             self.startup_update_worker.start()
 
     def on_startup_update_checked(self, latest_version, html_url, assets):
-        from ui.updater import is_newer_version
+        from ui.updater import is_newer_version, run_auto_update
         if latest_version and is_newer_version(VERSION, latest_version):
-            msg = QMessageBox(self)
-            msg.setIcon(QMessageBox.Icon.Information)
-            msg.setWindowTitle("Доступно обновление")
-            msg.setText(f"Доступна новая версия: {latest_version}.\n\nХотите запустить автоматическое обновление?")
-            msg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-            msg.setDefaultButton(QMessageBox.StandardButton.Yes)
-            
-            apply_dark_title_bar(msg)
-            
-            if msg.exec() == QMessageBox.StandardButton.Yes:
-                from ui.updater import run_auto_update
-                run_auto_update(self, latest_version, assets)
+            run_auto_update(self, latest_version, assets, silent_if_source=True)
 
     def populate_pacs_server_combo(self):
         self.pacs_server_combo.blockSignals(True)
