@@ -786,6 +786,7 @@ class MprSliceWidget(QWidget):
         self.window_center = 40.0
 
         self.zoom_factor = 1.0
+        self.pan_mm = QPointF(0, 0)
         self.pan_offset = QPointF(0, 0)
         self.axis_mm = [0.0, 0.0, 0.0]
         self.rotation_angle = 0.0
@@ -1541,10 +1542,23 @@ class MprSliceWidget(QWidget):
 
     def set_zoom(self, zoom: float) -> None:
         self.zoom_factor = max(0.05, min(30.0, float(zoom)))
+        sc = self._compute_scale()
+        self.pan_offset = QPointF(self.pan_mm.x() * sc, self.pan_mm.y() * sc)
+        self.update()
+
+    def set_pan_mm(self, pan_mm: QPointF) -> None:
+        self.pan_mm = QPointF(pan_mm)
+        sc = self._compute_scale()
+        self.pan_offset = QPointF(self.pan_mm.x() * sc, self.pan_mm.y() * sc)
         self.update()
 
     def set_pan(self, pan: QPointF) -> None:
         self.pan_offset = QPointF(pan)
+        sc = self._compute_scale()
+        if sc > 1e-6:
+            self.pan_mm = QPointF(pan.x() / sc, pan.y() / sc)
+        else:
+            self.pan_mm = QPointF(0, 0)
         self.update()
 
     def _compute_scale(self) -> float:
@@ -1816,8 +1830,9 @@ class MprSliceWidget(QWidget):
         w_height = float(self.height())
         phys_w, phys_h, img_w, img_h = self._get_physical_dims()
 
-        # Compute aspect-preserving fit rectangle with unified volume scale and pan
+        # Compute aspect-preserving fit rectangle with unified volume scale and scale-invariant pan
         scale = self._compute_scale()
+        self.pan_offset = QPointF(self.pan_mm.x() * scale, self.pan_mm.y() * scale)
         draw_w = phys_w * scale
         draw_h = phys_h * scale
         draw_x = (w_width - draw_w) / 2.0 + self.pan_offset.x()
@@ -2109,8 +2124,10 @@ class MprSliceWidget(QWidget):
 
             # Keep visual crosshairs fixed on screen while linked pan shifts CT slices underneath;
             # MprPanelWidget._on_subview_pan_delta recomputes orthogonal slices from crosshair pos.
-            self.pan_offset = self.pan_offset + QPointF(dx_pan, dy_pan)
-            self.pan_changed.emit(self.pan_offset)
+            sc = max(1e-6, float(self._compute_scale()))
+            self.pan_mm = self.pan_mm + QPointF(dx_pan / sc, dy_pan / sc)
+            self.pan_offset = QPointF(self.pan_mm.x() * sc, self.pan_mm.y() * sc)
+            self.pan_changed.emit(self.pan_mm)
             self.pan_delta_requested.emit(self.plane_type, dx_pan, dy_pan)
             self.update()
             return
@@ -2373,9 +2390,9 @@ class MprPanelWidget(QWidget):
         self.window_center = 40.0
         self.zoom_factor = 1.0
         self.pan_offset = QPointF(0, 0)
-        self.pan_x = 0.0
-        self.pan_y = 0.0
-        self.pan_z = 0.0
+        self.pan_mm_x = 0.0
+        self.pan_mm_y = 0.0
+        self.pan_mm_z = 0.0
         self.axis_mm = [0.0, 0.0, 0.0]
         self.rot_x = 0.0
         self.rot_y = 0.0
@@ -2503,9 +2520,9 @@ class MprPanelWidget(QWidget):
         self.slice_files = [item[0] if isinstance(item, tuple) else item for item in (slice_files or [])]
         self.zoom_factor = max(0.05, min(30.0, float(initial_zoom)))
         self.pan_offset = QPointF(0, 0)
-        self.pan_x = 0.0
-        self.pan_y = 0.0
-        self.pan_z = 0.0
+        self.pan_mm_x = 0.0
+        self.pan_mm_y = 0.0
+        self.pan_mm_z = 0.0
         self.axis_mm = [0.0, 0.0, 0.0]
         self._rot_coalesce_timer.stop()
         self._rot_refine_timer.stop()
@@ -2815,17 +2832,11 @@ class MprPanelWidget(QWidget):
         return min(cell_w / max_w, cell_h / max_h) * self.zoom_factor
 
     def _apply_pan_to_views(self) -> None:
-        self.pan_offset = QPointF(self.pan_x, self.pan_y)
-        self.view_axial.set_pan(QPointF(self.pan_x, self.pan_y))
-        self.view_coronal.set_pan(QPointF(self.pan_x, self.pan_z))
+        self.pan_offset = QPointF(self.pan_mm_x, self.pan_mm_y)
+        self.view_axial.set_pan_mm(QPointF(self.pan_mm_x, self.pan_mm_y))
+        self.view_coronal.set_pan_mm(QPointF(self.pan_mm_x, self.pan_mm_z))
         # Sagittal horizontal axis maps Posterior-left / Anterior-right (inverted relative to Axial Y)
-        self.view_sagittal.set_pan(QPointF(-self.pan_y, self.pan_z))
-
-    def _get_effective_scale(self, view: MprSliceWidget | None = None) -> float:
-        scale = self.get_unified_scale()
-        if scale <= 0.0 and view is not None:
-            scale = view._compute_scale()
-        return max(1e-6, float(scale))
+        self.view_sagittal.set_pan_mm(QPointF(-self.pan_mm_y, self.pan_mm_z))
 
     def _apply_axis_mm_to_views(self) -> None:
         coords = list(self.axis_mm)
@@ -2841,16 +2852,13 @@ class MprPanelWidget(QWidget):
         for idx in axis_indices:
             if idx == 0:
                 fx = fc[0] / max(1.0, float(cols - 1))
-                sc = self._get_effective_scale(self.view_axial)
-                self.axis_mm[0] = (fx - 0.5) * float(cols) * dx + (self.pan_x / sc if abs(self.pan_x) > 1e-9 else 0.0)
+                self.axis_mm[0] = (fx - 0.5) * float(cols) * dx + self.pan_mm_x
             elif idx == 1:
                 fy = fc[1] / max(1.0, float(rows - 1))
-                sc = self._get_effective_scale(self.view_axial)
-                self.axis_mm[1] = (fy - 0.5) * float(rows) * dy + (self.pan_y / sc if abs(self.pan_y) > 1e-9 else 0.0)
+                self.axis_mm[1] = (fy - 0.5) * float(rows) * dy + self.pan_mm_y
             elif idx == 2:
                 fz = fc[2] / max(1.0, float(n_z - 1))
-                sc = self._get_effective_scale(self.view_coronal)
-                self.axis_mm[2] = (fz - 0.5) * float(n_z) * dz - (self.pan_z / sc if abs(self.pan_z) > 1e-9 else 0.0)
+                self.axis_mm[2] = (fz - 0.5) * float(n_z) * dz - self.pan_mm_z
         self._apply_axis_mm_to_views()
 
     def get_axis_mm_3d(self) -> tuple[float, float, float]:
@@ -2873,8 +2881,8 @@ class MprPanelWidget(QWidget):
         phys_w, phys_h, _, _ = source_view._get_physical_dims()
         draw_w = phys_w * sc
         draw_h = phys_h * sc
-        draw_x = (ww - draw_w) / 2.0 + source_view.pan_offset.x()
-        draw_y = (wh - draw_h) / 2.0 + source_view.pan_offset.y()
+        draw_x = (ww - draw_w) / 2.0 + source_view.pan_mm.x() * sc
+        draw_y = (wh - draw_h) / 2.0 + source_view.pan_mm.y() * sc
         cx_px, cy_px = source_view.get_crosshair_screen_pos(ww, wh, sc)
 
         fx = max(0.0, min(1.0, (cx_px - draw_x) / max(1.0, draw_w)))
@@ -2895,20 +2903,20 @@ class MprPanelWidget(QWidget):
         self._schedule_nav_update("pan", source_view, new_x, new_y, new_z, new_float)
 
     def set_pan(self, pan: QPointF) -> None:
-        self.pan_x = pan.x()
-        self.pan_y = pan.y()
+        self.pan_mm_x = pan.x()
+        self.pan_mm_y = pan.y()
         self._apply_pan_to_views()
 
     def set_plane_pan(self, plane_type: str, pan: QPointF) -> None:
         if plane_type == PLANE_AXIAL:
-            self.pan_x = pan.x()
-            self.pan_y = pan.y()
+            self.pan_mm_x = pan.x()
+            self.pan_mm_y = pan.y()
         elif plane_type == PLANE_CORONAL:
-            self.pan_x = pan.x()
-            self.pan_z = pan.y()
+            self.pan_mm_x = pan.x()
+            self.pan_mm_z = pan.y()
         elif plane_type == PLANE_SAGITTAL:
-            self.pan_y = -pan.x()
-            self.pan_z = pan.y()
+            self.pan_mm_y = -pan.x()
+            self.pan_mm_z = pan.y()
         self._apply_pan_to_views()
 
     def _apply_rotation_around_cursor(self, R_new: np.ndarray, is_reset: bool = False, draft: bool = False) -> None:
@@ -3000,13 +3008,11 @@ class MprPanelWidget(QWidget):
         if self.vol is None:
             return
         self.reset_rotation()
-        self.pan_x = 0.0
-        self.pan_y = 0.0
-        self.pan_z = 0.0
+        self.pan_mm_x = 0.0
+        self.pan_mm_y = 0.0
+        self.pan_mm_z = 0.0
         self.pan_offset = QPointF(0, 0)
-        self.view_axial.set_pan(QPointF(0, 0))
-        self.view_coronal.set_pan(QPointF(0, 0))
-        self.view_sagittal.set_pan(QPointF(0, 0))
+        self._apply_pan_to_views()
         n_z, rows, cols = self.vol.shape
         cx = cols // 2
         cy = rows // 2
@@ -3331,26 +3337,34 @@ class MprPanelWidget(QWidget):
 
     def _on_subview_pan_delta(self, plane_type: str, dx: float, dy: float) -> None:
         if plane_type == PLANE_AXIAL:
-            self.pan_x += dx
-            self.pan_y += dy
-            plane_pan = QPointF(self.pan_x, self.pan_y)
             source_view = self.view_axial
         elif plane_type == PLANE_CORONAL:
-            self.pan_x += dx
-            self.pan_z += dy
-            plane_pan = QPointF(self.pan_x, self.pan_z)
             source_view = self.view_coronal
-        else:  # PLANE_SAGITTAL
-            self.pan_y -= dx
-            self.pan_z += dy
-            plane_pan = QPointF(-self.pan_y, self.pan_z)
+        else:
             source_view = self.view_sagittal
+
+        sc = max(1e-6, float(source_view._compute_scale()))
+        dx_mm = dx / sc
+        dy_mm = dy / sc
+
+        if plane_type == PLANE_AXIAL:
+            self.pan_mm_x += dx_mm
+            self.pan_mm_y += dy_mm
+            plane_pan = QPointF(self.pan_mm_x, self.pan_mm_y)
+        elif plane_type == PLANE_CORONAL:
+            self.pan_mm_x += dx_mm
+            self.pan_mm_z += dy_mm
+            plane_pan = QPointF(self.pan_mm_x, self.pan_mm_z)
+        else:  # PLANE_SAGITTAL
+            self.pan_mm_y -= dx_mm
+            self.pan_mm_z += dy_mm
+            plane_pan = QPointF(-self.pan_mm_y, self.pan_mm_z)
 
         self._apply_pan_to_views()
         self._recompute_cursor_from_view(source_view)
         if plane_type:
             self.plane_pan_changed.emit(plane_type, plane_pan)
-        self.pan_changed.emit(QPointF(self.pan_x, self.pan_y))
+        self.pan_changed.emit(QPointF(self.pan_mm_x, self.pan_mm_y))
 
     def _flush_coalesced_rotation(self) -> None:
         pending = self._pending_rot
@@ -3458,6 +3472,7 @@ class MprPanelWidget(QWidget):
                 else:
                     v.hide()
             self.view_empty.hide()
+        self._apply_pan_to_views()
         self.plane_maximized.emit(self._maximized_plane or "")
 
     def _toggle_maximize_plane(self, plane_type: str) -> None:
