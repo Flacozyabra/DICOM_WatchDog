@@ -2443,8 +2443,12 @@ class MprPanelWidget(QWidget):
         self._adaptive_slow_streak = 0
         self._adaptive_fast_streak = 0
         self._fast_motion_active = False
+        self._rot_precision_mode = True
+        self._rot_speed_ema = 0.0
+        self._pan_speed_ema = 0.0
         self._last_rot_event_ts = 0.0
         self._last_rot_event_angle: float | None = None
+        self._last_rot_event_plane: str | None = None
         self._last_pan_event_ts = 0.0
         self._interactive_draft = False
         self._pending_rot: tuple[str, float] | None = None
@@ -2564,6 +2568,7 @@ class MprPanelWidget(QWidget):
         self._pending_rot = None
         self._stop_nav_timers()
         self._interactive_draft = False
+        self._reset_adaptive_motion_state()
         self.rot_x = 0.0
         self.rot_y = 0.0
         self.rot_z = 0.0
@@ -2686,6 +2691,7 @@ class MprPanelWidget(QWidget):
         self._pending_rot = None
         self._stop_nav_timers()
         self._interactive_draft = False
+        self._reset_adaptive_motion_state()
         self.vol = None
         self.spline_coeffs = None
         self.slice_files = []
@@ -2853,6 +2859,29 @@ class MprPanelWidget(QWidget):
         (1.00, 128, True),   # Tier 2: native CT resolution with order=1 + AA contours
     )
 
+    @staticmethod
+    def _update_motion_ema(
+        prev_ema: float,
+        inst_rate: float,
+        dt: float,
+        spike_active: bool,
+    ) -> float:
+        if prev_ema <= 0.0:
+            return inst_rate if spike_active else inst_rate * 0.35
+        alpha = min(0.55, max(0.15, dt / 0.12))
+        ema = (1.0 - alpha) * prev_ema + alpha * inst_rate
+        return max(ema, inst_rate) if spike_active else ema
+
+    def _reset_adaptive_motion_state(self) -> None:
+        self._fast_motion_active = False
+        self._rot_precision_mode = True
+        self._rot_speed_ema = 0.0
+        self._pan_speed_ema = 0.0
+        self._last_rot_event_ts = 0.0
+        self._last_rot_event_angle = None
+        self._last_rot_event_plane = None
+        self._last_pan_event_ts = 0.0
+
     def set_adaptive_quality(self, enabled: bool) -> None:
         """Enable or disable adaptive draft quality during interactive rotation and panning."""
         enabled = bool(enabled)
@@ -2863,7 +2892,7 @@ class MprPanelWidget(QWidget):
         self._adaptive_ema_ms = 0.0
         self._adaptive_slow_streak = 0
         self._adaptive_fast_streak = 0
-        self._fast_motion_active = False
+        self._reset_adaptive_motion_state()
         self._apply_adaptive_profile()
         for v in (self.view_axial, self.view_coronal, self.view_sagittal):
             v.set_adaptive_quality(enabled)
@@ -3103,6 +3132,7 @@ class MprPanelWidget(QWidget):
         self._pending_rot = None
         self._stop_nav_timers()
         self._interactive_draft = False
+        self._reset_adaptive_motion_state()
         for v in (self.view_axial, self.view_coronal, self.view_sagittal):
             v._is_rotating = False
             v._is_wheel_rotating = False
@@ -3140,6 +3170,7 @@ class MprPanelWidget(QWidget):
         self._pending_rot = None
         self._stop_nav_timers()
         self._interactive_draft = False
+        self._reset_adaptive_motion_state()
 
         self.rot_x = float(res["rot_x"])
         self.rot_y = float(res["rot_y"])
@@ -3426,6 +3457,8 @@ class MprPanelWidget(QWidget):
         self._stop_nav_timers()
         self._interactive_draft = False
         self._fast_motion_active = False
+        self._pan_speed_ema = 0.0
+        self._last_pan_event_ts = 0.0
         self._apply_adaptive_profile()
         if pending is not None:
             self._apply_nav_payload(pending, draft=False)
@@ -3435,6 +3468,8 @@ class MprPanelWidget(QWidget):
 
     def on_subview_pan_ended(self) -> None:
         self._fast_motion_active = False
+        self._pan_speed_ema = 0.0
+        self._last_pan_event_ts = 0.0
         self._apply_adaptive_profile()
         for v in (self.view_axial, self.view_coronal, self.view_sagittal):
             v._is_panning = False
@@ -3461,9 +3496,22 @@ class MprPanelWidget(QWidget):
 
         if self.adaptive_quality:
             now = time.perf_counter()
-            dt = max(0.016, now - self._last_pan_event_ts) if self._last_pan_event_ts > 0.0 else 0.05
+            raw_dt = (now - self._last_pan_event_ts) if self._last_pan_event_ts > 0.0 else 0.08
+            if raw_dt > 0.35:
+                self._pan_speed_ema = 0.0
+            dt = max(0.025, min(0.35, raw_dt))
             dist_px = math.hypot(dx, dy)
-            self._fast_motion_active = (dist_px >= 12.0 or (dist_px / dt) >= 280.0)
+            inst_px_s = dist_px / dt
+            self._pan_speed_ema = self._update_motion_ema(
+                self._pan_speed_ema,
+                inst_px_s,
+                dt,
+                spike_active=(dist_px >= 18.0),
+            )
+            if self._pan_speed_ema >= 320.0 or dist_px >= 18.0:
+                self._fast_motion_active = True
+            elif self._pan_speed_ema < 180.0 and dist_px < 10.0:
+                self._fast_motion_active = False
             self._last_pan_event_ts = now
             self._apply_adaptive_profile()
 
@@ -3496,7 +3544,7 @@ class MprPanelWidget(QWidget):
         if pending is None:
             return
         plane_type, angle = pending
-        use_draft = bool(self.adaptive_quality)
+        use_draft = bool(self.adaptive_quality and not self._rot_precision_mode)
         self._interactive_draft = use_draft
         t0 = time.perf_counter()
         try:
@@ -3514,6 +3562,15 @@ class MprPanelWidget(QWidget):
         self._rot_refine_timer.stop()
         pending = self._pending_rot
         self._pending_rot = None
+        has_draft = any(
+            getattr(v, "_slice_is_draft", False)
+            for v in (self.view_axial, self.view_coronal, self.view_sagittal)
+        )
+        self._interactive_draft = False
+        self._reset_adaptive_motion_state()
+        self._apply_adaptive_profile()
+        if pending is None and not has_draft:
+            return
         if plane_type is None and pending is not None:
             plane_type = pending[0]
         plane_type = plane_type or PLANE_AXIAL
@@ -3521,28 +3578,31 @@ class MprPanelWidget(QWidget):
             self.rot_z if plane_type == PLANE_AXIAL
             else (self.rot_y if plane_type == PLANE_CORONAL else self.rot_x)
         )
-        self._interactive_draft = False
-        self._fast_motion_active = False
-        self._apply_adaptive_profile()
         self._apply_rotation_around_cursor(self._compute_rotation_matrix(), draft=False)
         self._last_rot_render_ts = time.perf_counter()
         self.rotation_changed.emit(plane_type, angle)
 
     def _on_subview_rotation_finished(self, plane_type: str) -> None:
-        self._fast_motion_active = False
-        self._last_rot_event_angle = None
-        self._apply_adaptive_profile()
         if self._pending_rot is not None or any(
             getattr(v, "_slice_is_draft", False)
             for v in (self.view_axial, self.view_coronal, self.view_sagittal)
         ):
             self._refine_rotation(plane_type)
+        else:
+            self._rot_coalesce_timer.stop()
+            self._rot_refine_timer.stop()
+            self._reset_adaptive_motion_state()
+            self._apply_adaptive_profile()
 
     def _on_subview_rotation_changed(self, plane_type: str, angle: float) -> None:
         sender_view = self.sender()
         is_drag = bool(getattr(sender_view, "_is_rotating", False))
         is_wheel = bool(getattr(sender_view, "_is_wheel_rotating", False))
 
+        prev_plane_angle = (
+            self.rot_z if plane_type == PLANE_AXIAL
+            else (self.rot_y if plane_type == PLANE_CORONAL else self.rot_x)
+        )
         if plane_type == PLANE_AXIAL:
             self.rot_z = angle
         elif plane_type == PLANE_CORONAL:
@@ -3553,14 +3613,46 @@ class MprPanelWidget(QWidget):
         if is_drag or is_wheel:
             now = time.perf_counter()
             if self.adaptive_quality:
-                dt = max(0.016, now - self._last_rot_event_ts) if self._last_rot_event_ts > 0.0 else 0.05
-                prev_ang = self._last_rot_event_angle
-                d_ang = ((angle - prev_ang + 180.0) % 360.0 - 180.0) if prev_ang is not None else 0.0
-                self._fast_motion_active = (abs(d_ang) >= 2.5 or (abs(d_ang) / dt) >= 45.0)
+                if (
+                    self._last_rot_event_plane == plane_type
+                    and self._last_rot_event_angle is not None
+                ):
+                    prev_ang = self._last_rot_event_angle
+                    raw_dt = (now - self._last_rot_event_ts) if self._last_rot_event_ts > 0.0 else 0.08
+                else:
+                    prev_ang = prev_plane_angle
+                    raw_dt = 0.08
+                    self._rot_speed_ema = 0.0
+                if raw_dt > 0.35:
+                    self._rot_speed_ema = 0.0
+                dt = max(0.025, min(0.35, raw_dt))
+                d_ang = ((angle - prev_ang + 180.0) % 360.0 - 180.0)
+                inst_deg_s = abs(d_ang) / dt
+                self._rot_speed_ema = self._update_motion_ema(
+                    self._rot_speed_ema,
+                    inst_deg_s,
+                    dt,
+                    spike_active=(abs(d_ang) >= 2.0),
+                )
                 self._last_rot_event_ts = now
                 self._last_rot_event_angle = angle
+                self._last_rot_event_plane = plane_type
+
+                if self._rot_speed_ema >= 14.0 or abs(d_ang) >= 1.2:
+                    self._rot_precision_mode = False
+                elif self._rot_speed_ema <= 7.0 and abs(d_ang) <= 0.4:
+                    self._rot_precision_mode = True
+
+                if self._rot_speed_ema >= 55.0 or abs(d_ang) >= 3.0:
+                    self._fast_motion_active = True
+                elif self._rot_speed_ema < 30.0 and abs(d_ang) < 1.5:
+                    self._fast_motion_active = False
+
                 self._apply_adaptive_profile()
-                self._rot_refine_timer.start()
+                if self._rot_precision_mode:
+                    self._rot_refine_timer.stop()
+                else:
+                    self._rot_refine_timer.start()
             else:
                 self._rot_refine_timer.stop()
 
