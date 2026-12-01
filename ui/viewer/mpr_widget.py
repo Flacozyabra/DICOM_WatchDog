@@ -2088,43 +2088,9 @@ class MprSliceWidget(QWidget):
             dx_pan = float(delta.x())
             dy_pan = float(delta.y())
 
-            # Update pan offset
+            # Keep anatomical crosshair coordinates fixed during pan (Eclipse-style linked pan):
+            # only viewport pan_offset moves while axes remain anchored to the anatomy.
             self.pan_offset = self.pan_offset + QPointF(dx_pan, dy_pan)
-
-            # Recompute voxel under the stationary crosshairs (cx_px, cy_px)
-            if self.vol is not None and not self._target_rect.isEmpty():
-                n_z, rows, cols = self.vol.shape
-                draw_w = self._target_rect.width()
-                draw_h = self._target_rect.height()
-
-                if not hasattr(self, "_float_cur") or self._float_cur is None:
-                    self._float_cur = [float(self.cur_x), float(self.cur_y), float(self.cur_z)]
-
-                if self.plane_type == PLANE_AXIAL:
-                    self._float_cur[0] -= dx_pan * (cols - 1) / max(1.0, draw_w)
-                    self._float_cur[1] -= dy_pan * (rows - 1) / max(1.0, draw_h)
-                elif self.plane_type == PLANE_CORONAL:
-                    self._float_cur[0] -= dx_pan * (cols - 1) / max(1.0, draw_w)
-                    self._float_cur[2] += dy_pan * (n_z - 1) / max(1.0, draw_h)
-                else:  # PLANE_SAGITTAL
-                    self._float_cur[1] += dx_pan * (rows - 1) / max(1.0, draw_w)
-                    self._float_cur[2] += dy_pan * (n_z - 1) / max(1.0, draw_h)
-
-                self._float_cur[0] = max(0.0, min(float(cols - 1), self._float_cur[0]))
-                self._float_cur[1] = max(0.0, min(float(rows - 1), self._float_cur[1]))
-                self._float_cur[2] = max(0.0, min(float(n_z - 1), self._float_cur[2]))
-
-                new_x = int(round(self._float_cur[0]))
-                new_y = int(round(self._float_cur[1]))
-                new_z = int(round(self._float_cur[2]))
-
-                self.set_cursor(new_x, new_y, new_z, float_cur=self._float_cur, draft=True)
-                parent_panel = self.parent()
-                if hasattr(parent_panel, "_schedule_nav_update"):
-                    parent_panel._schedule_nav_update("pan", self, new_x, new_y, new_z, self._float_cur)
-                else:
-                    self.cursor_moved.emit(new_x, new_y, new_z)
-
             self.pan_changed.emit(self.pan_offset)
             self.pan_delta_requested.emit(self.plane_type, dx_pan, dy_pan)
             self.update()
@@ -2461,7 +2427,6 @@ class MprPanelWidget(QWidget):
         for v in (self.view_axial, self.view_coronal, self.view_sagittal):
             v.cursor_moved.connect(self._on_subview_cursor_moved)
             v.zoom_changed.connect(self._on_subview_zoom_changed)
-            v.pan_changed.connect(self._on_subview_pan_changed)
             v.pan_delta_requested.connect(self._on_subview_pan_delta)
             v.rotation_changed.connect(self._on_subview_rotation_changed)
             v.rotation_finished.connect(self._on_subview_rotation_finished)
@@ -2824,13 +2789,17 @@ class MprPanelWidget(QWidget):
         max_h = max(float(rows * dy), float(n_z * dz))
         return min(cell_w / max_w, cell_h / max_h) * self.zoom_factor
 
-    def set_pan(self, pan: QPointF) -> None:
-        self.pan_offset = QPointF(pan)
-        self.pan_x = pan.x()
-        self.pan_y = pan.y()
+    def _apply_pan_to_views(self) -> None:
+        self.pan_offset = QPointF(self.pan_x, self.pan_y)
         self.view_axial.set_pan(QPointF(self.pan_x, self.pan_y))
         self.view_coronal.set_pan(QPointF(self.pan_x, self.pan_z))
-        self.view_sagittal.set_pan(QPointF(self.pan_y, self.pan_z))
+        # Sagittal horizontal axis maps Posterior-left / Anterior-right (inverted relative to Axial Y)
+        self.view_sagittal.set_pan(QPointF(-self.pan_y, self.pan_z))
+
+    def set_pan(self, pan: QPointF) -> None:
+        self.pan_x = pan.x()
+        self.pan_y = pan.y()
+        self._apply_pan_to_views()
 
     def set_plane_pan(self, plane_type: str, pan: QPointF) -> None:
         if plane_type == PLANE_AXIAL:
@@ -2840,11 +2809,9 @@ class MprPanelWidget(QWidget):
             self.pan_x = pan.x()
             self.pan_z = pan.y()
         elif plane_type == PLANE_SAGITTAL:
-            self.pan_y = pan.x()
+            self.pan_y = -pan.x()
             self.pan_z = pan.y()
-        self.view_axial.set_pan(QPointF(self.pan_x, self.pan_y))
-        self.view_coronal.set_pan(QPointF(self.pan_x, self.pan_z))
-        self.view_sagittal.set_pan(QPointF(self.pan_y, self.pan_z))
+        self._apply_pan_to_views()
 
     def _apply_rotation_around_cursor(self, R_new: np.ndarray, is_reset: bool = False, draft: bool = False) -> None:
         """Update rotation matrix while keeping the 3D world point under the crosshair stationary."""
@@ -3249,7 +3216,11 @@ class MprPanelWidget(QWidget):
         for v in (self.view_axial, self.view_coronal, self.view_sagittal):
             v._is_panning = False
             v.update()
-        self._refine_navigation()
+        if self._pending_nav is not None or any(
+            getattr(v, "_slice_is_draft", False)
+            for v in (self.view_axial, self.view_coronal, self.view_sagittal)
+        ):
+            self._refine_navigation()
 
     def _on_subview_zoom_changed(self, zoom: float) -> None:
         self.zoom_factor = max(0.05, min(30.0, float(zoom)))
@@ -3261,26 +3232,20 @@ class MprPanelWidget(QWidget):
         if plane_type == PLANE_AXIAL:
             self.pan_x += dx
             self.pan_y += dy
+            plane_pan = QPointF(self.pan_x, self.pan_y)
         elif plane_type == PLANE_CORONAL:
             self.pan_x += dx
             self.pan_z += dy
+            plane_pan = QPointF(self.pan_x, self.pan_z)
         else:  # PLANE_SAGITTAL
-            self.pan_y += dx
+            self.pan_y -= dx
             self.pan_z += dy
+            plane_pan = QPointF(-self.pan_y, self.pan_z)
 
-        self.view_axial.set_pan(QPointF(self.pan_x, self.pan_y))
-        self.view_coronal.set_pan(QPointF(self.pan_x, self.pan_z))
-        self.view_sagittal.set_pan(QPointF(self.pan_y, self.pan_z))
+        self._apply_pan_to_views()
         if plane_type:
-            self.plane_pan_changed.emit(plane_type, QPointF(self.pan_x, self.pan_y))
+            self.plane_pan_changed.emit(plane_type, plane_pan)
         self.pan_changed.emit(QPointF(self.pan_x, self.pan_y))
-
-    def _on_subview_pan_changed(self, pan: QPointF) -> None:
-        sender_view = self.sender()
-        plane_type = getattr(sender_view, "plane_type", None)
-        if plane_type:
-            self.plane_pan_changed.emit(plane_type, pan)
-        self.pan_changed.emit(pan)
 
     def _flush_coalesced_rotation(self) -> None:
         pending = self._pending_rot
