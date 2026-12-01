@@ -825,6 +825,10 @@ class MprSliceWidget(QWidget):
         self._cached_slice_hu: np.ndarray | None = None
         self.smooth_rendering: bool = True
         self.isotropic_sampling: bool = True
+        self.adaptive_quality: bool = True
+        self.draft_scale: float = 1.0
+        self.draft_grid_cap: int = 128
+        self.draft_aa: bool = True
         self._iso_z_cache: dict = {}
         self._ruler_drawing: bool = False
         self._ruler_norm_pts: tuple[tuple[float, float], tuple[float, float]] | None = None
@@ -885,6 +889,20 @@ class MprSliceWidget(QWidget):
         self.isotropic_sampling = enabled
         if self.vol is not None and self.plane_type in (PLANE_CORONAL, PLANE_SAGITTAL):
             self.refresh_slice(draft=False)
+
+    def set_adaptive_quality(self, enabled: bool) -> None:
+        """Enable or disable adaptive draft quality during interactive rotation/pan."""
+        enabled = bool(enabled)
+        if self.adaptive_quality == enabled:
+            return
+        self.adaptive_quality = enabled
+        if not self.adaptive_quality and getattr(self, "_slice_is_draft", False) and self.vol is not None:
+            self.refresh_slice(draft=False)
+
+    def set_draft_profile(self, draft_scale: float, grid_cap: int, use_aa: bool) -> None:
+        self.draft_scale = max(0.25, min(1.0, float(draft_scale)))
+        self.draft_grid_cap = max(32, min(192, int(grid_cap)))
+        self.draft_aa = bool(use_aa)
 
     def _screen_to_target_norm(self, pt: QPointF) -> tuple[float, float]:
         rect = self._target_rect
@@ -1130,6 +1148,8 @@ class MprSliceWidget(QWidget):
         my_draft = bool(getattr(self, "_slice_is_draft", False)) if target_draft is None else bool(target_draft)
         if my_draft != bool(getattr(donor, "_slice_is_draft", False)):
             return False
+        if my_draft and int(getattr(self, "draft_grid_cap", 128)) != int(getattr(donor, "draft_grid_cap", 128)):
+            return False
         if not np.allclose(self.rot_matrix, donor.rot_matrix, atol=1e-5):
             return False
         if not np.allclose(self.frame_origin_mm, donor.frame_origin_mm, atol=1e-3):
@@ -1193,9 +1213,10 @@ class MprSliceWidget(QWidget):
 
         span_x_full_mm = max(1e-3, abs(du_dnx))
         span_y_full_mm = max(1e-3, abs(dv_dny))
-        grid_cap = 80 if is_draft_contours else 192
+        use_draft_grid = bool(is_draft_contours and getattr(self, "adaptive_quality", True))
+        grid_cap = max(32, min(192, int(getattr(self, "draft_grid_cap", 128)))) if use_draft_grid else 192
         base_step_mm = max(1.0, min(c_dx, c_dy, c_dz))
-        step_mm = base_step_mm * (192.0 / grid_cap) if is_draft_contours else base_step_mm
+        step_mm = base_step_mm * (192.0 / grid_cap) if use_draft_grid else base_step_mm
 
         raw_items: list[tuple[int, np.ndarray | None, list[tuple[float, float]]]] = []
         for roi_num, roi_data in self.structures.items():
@@ -1366,7 +1387,7 @@ class MprSliceWidget(QWidget):
                     self._cached_contour_drawables.append((color, [], path, poi_norm_pts))
             return
 
-        is_draft_contours = bool(getattr(self, "_slice_is_draft", False))
+        is_draft_contours = bool(getattr(self, "_slice_is_draft", False)) and bool(getattr(self, "adaptive_quality", True))
         raw_items = self._compute_sdf_contour_segments(is_draft_contours)
         self._apply_sdf_contour_segments(raw_items)
 
@@ -1383,7 +1404,9 @@ class MprSliceWidget(QWidget):
 
         painter.save()
         painter.setClipRect(self._target_rect)
-        painter.setRenderHint(RENDER_AA, not bool(getattr(self, "_slice_is_draft", False)))
+        is_draft = bool(getattr(self, "_slice_is_draft", False))
+        use_aa = (not is_draft) or (not getattr(self, "adaptive_quality", True)) or bool(getattr(self, "draft_aa", True))
+        painter.setRenderHint(RENDER_AA, use_aa)
 
         painter.save()
         painter.translate(draw_x, draw_y)
@@ -1513,10 +1536,11 @@ class MprSliceWidget(QWidget):
         self.cur_z = cur_z
         self._float_cur = new_float
 
+        eff_draft = bool(draft and getattr(self, "adaptive_quality", True))
         if not need_slice_refresh:
             self.update()
         elif refresh:
-            self.refresh_slice(draft=draft)
+            self.refresh_slice(draft=eff_draft)
         return need_slice_refresh
 
     def _update_pixmap_from_hu(self, slice_hu: np.ndarray) -> None:
@@ -1579,10 +1603,11 @@ class MprSliceWidget(QWidget):
             self._idx_cache[length] = vec
         return vec
 
-    @staticmethod
-    def _draft_dim(full_dim: int, draft: bool) -> int:
-        if draft and full_dim > 32:
-            return max(32, (full_dim + 1) // 2)
+    def _draft_dim(self, full_dim: int, draft: bool) -> int:
+        if draft and getattr(self, "adaptive_quality", True) and full_dim > 32:
+            scale = float(getattr(self, "draft_scale", 1.0))
+            if scale < 0.999:
+                return max(32, int(round(full_dim * scale)))
         return full_dim
 
     def _get_sampled_vector(self, length: int, count: int) -> np.ndarray:
@@ -1722,6 +1747,7 @@ class MprSliceWidget(QWidget):
         """Pure NumPy/SciPy slice extraction safe to run in worker threads."""
         if self.vol is None:
             return None
+        draft = bool(draft and getattr(self, "adaptive_quality", True))
         n_z = int(self.vol.shape[0])
         try:
             is_rot = self._is_rotated()
@@ -2411,6 +2437,15 @@ class MprPanelWidget(QWidget):
         self.hu_active = False
         self.smooth_rendering = True
         self.isotropic_sampling = True
+        self.adaptive_quality = True
+        self._adaptive_tier = 2  # 0=(0.5x,80,no-AA), 1=(0.75x,96,no-AA), 2=(1.0x,128,AA)
+        self._adaptive_ema_ms = 0.0
+        self._adaptive_slow_streak = 0
+        self._adaptive_fast_streak = 0
+        self._fast_motion_active = False
+        self._last_rot_event_ts = 0.0
+        self._last_rot_event_angle: float | None = None
+        self._last_pan_event_ts = 0.0
         self._interactive_draft = False
         self._pending_rot: tuple[str, float] | None = None
         self._last_rot_render_ts = 0.0
@@ -2422,7 +2457,7 @@ class MprPanelWidget(QWidget):
 
         self._rot_refine_timer = QTimer(self)
         self._rot_refine_timer.setSingleShot(True)
-        self._rot_refine_timer.setInterval(120)
+        self._rot_refine_timer.setInterval(140)
         self._rot_refine_timer.timeout.connect(self._refine_rotation)
 
         self._pending_nav: tuple | None = None
@@ -2435,7 +2470,7 @@ class MprPanelWidget(QWidget):
 
         self._nav_refine_timer = QTimer(self)
         self._nav_refine_timer.setSingleShot(True)
-        self._nav_refine_timer.setInterval(120)
+        self._nav_refine_timer.setInterval(140)
         self._nav_refine_timer.timeout.connect(self._refine_navigation)
 
         self._setup_ui()
@@ -2553,6 +2588,16 @@ class MprPanelWidget(QWidget):
 
         self._sync_axis_mm_from_cursor_axes((0, 1, 2), float_cur=self._float_cur)
 
+        self._adaptive_tier = 2
+        self._adaptive_ema_ms = 0.0
+        self._adaptive_slow_streak = 0
+        self._adaptive_fast_streak = 0
+        self._fast_motion_active = False
+        self._last_rot_event_ts = 0.0
+        self._last_rot_event_angle = None
+        self._last_pan_event_ts = 0.0
+        self._apply_adaptive_profile()
+
         for v in (self.view_axial, self.view_coronal, self.view_sagittal):
             v._ruler_norm_pts = None
             v._ruler_drawing = False
@@ -2562,6 +2607,7 @@ class MprPanelWidget(QWidget):
             v.set_hu_active(self.hu_active)
             v.smooth_rendering = self.smooth_rendering
             v.isotropic_sampling = self.isotropic_sampling
+            v.adaptive_quality = self.adaptive_quality
             v.set_zoom(self.zoom_factor)
             v.set_pan(QPointF(0, 0))
             v.set_rotation_matrix(R, 0.0, frame_origin_mm=self._frame_origin_mm)
@@ -2739,6 +2785,7 @@ class MprPanelWidget(QWidget):
         float_cur: list[float] | tuple[float, float, float] | None = None,
         draft: bool = False
     ) -> None:
+        eff_draft = bool(draft and self.adaptive_quality)
         self.cur_x = cur_x
         self.cur_y = cur_y
         self.cur_z = cur_z
@@ -2750,10 +2797,10 @@ class MprPanelWidget(QWidget):
 
         to_refresh = [
             v for v in (self.view_axial, self.view_coronal, self.view_sagittal)
-            if v.set_cursor(cur_x, cur_y, cur_z, float_cur=self._float_cur, draft=draft, refresh=False)
+            if v.set_cursor(cur_x, cur_y, cur_z, float_cur=self._float_cur, draft=eff_draft, refresh=False)
         ]
         if to_refresh:
-            self._refresh_views_batch(to_refresh, draft=draft)
+            self._refresh_views_batch(to_refresh, draft=eff_draft)
 
     def scroll_axial_to(self, target_z: int, draft: bool = False) -> None:
         """Scroll axial plane along rotated axis R[:, 2] while keeping Coronal and Sagittal fixed."""
@@ -2799,6 +2846,66 @@ class MprPanelWidget(QWidget):
         self.hu_active = bool(active)
         for v in (self.view_axial, self.view_coronal, self.view_sagittal):
             v.set_hu_active(self.hu_active)
+
+    _ADAPTIVE_TIERS = (
+        (0.50, 80, False),   # Tier 0: maximum responsiveness (256px equiv, fast contours)
+        (0.75, 96, False),   # Tier 1: balanced sharpness and framerate
+        (1.00, 128, True),   # Tier 2: native CT resolution with order=1 + AA contours
+    )
+
+    def set_adaptive_quality(self, enabled: bool) -> None:
+        """Enable or disable adaptive draft quality during interactive rotation and panning."""
+        enabled = bool(enabled)
+        if getattr(self, "adaptive_quality", True) == enabled:
+            return
+        self.adaptive_quality = enabled
+        self._adaptive_tier = 2
+        self._adaptive_ema_ms = 0.0
+        self._adaptive_slow_streak = 0
+        self._adaptive_fast_streak = 0
+        self._fast_motion_active = False
+        self._apply_adaptive_profile()
+        for v in (self.view_axial, self.view_coronal, self.view_sagittal):
+            v.set_adaptive_quality(enabled)
+        if not enabled:
+            self._rot_refine_timer.stop()
+            self._nav_refine_timer.stop()
+            self.refine_draft_views()
+
+    def _apply_adaptive_profile(self) -> None:
+        tier = max(0, min(len(self._ADAPTIVE_TIERS) - 1, int(self._adaptive_tier)))
+        if self._fast_motion_active and tier > 0:
+            tier -= 1
+        draft_scale, grid_cap, use_aa = self._ADAPTIVE_TIERS[tier]
+        for v in (self.view_axial, self.view_coronal, self.view_sagittal):
+            v.set_draft_profile(draft_scale, grid_cap, use_aa)
+
+    def _record_draft_frame_timing(self, elapsed_ms: float) -> None:
+        if not self.adaptive_quality:
+            return
+        parent_viewer = self.parent()
+        is_split = getattr(parent_viewer, "view_mode", "original") == "side_by_side"
+        budget_ms = 26.0 if is_split else 48.0
+
+        self._adaptive_ema_ms = (
+            elapsed_ms if self._adaptive_ema_ms <= 0.0
+            else (0.7 * self._adaptive_ema_ms + 0.3 * elapsed_ms)
+        )
+        if elapsed_ms > budget_ms * 1.15:
+            self._adaptive_fast_streak = 0
+            self._adaptive_slow_streak += 1
+            if (elapsed_ms > budget_ms * 1.8 or self._adaptive_slow_streak >= 2) and self._adaptive_tier > 0:
+                self._adaptive_tier -= 1
+                self._adaptive_slow_streak = 0
+        elif self._adaptive_ema_ms < budget_ms * 0.65 and not self._fast_motion_active:
+            self._adaptive_slow_streak = 0
+            self._adaptive_fast_streak += 1
+            if self._adaptive_fast_streak >= 6 and self._adaptive_tier < len(self._ADAPTIVE_TIERS) - 1:
+                self._adaptive_tier += 1
+                self._adaptive_fast_streak = 0
+        else:
+            self._adaptive_slow_streak = 0
+        self._apply_adaptive_profile()
 
     def set_smooth_rendering(self, enabled: bool) -> None:
         """Enable or disable smooth pixmap scaling across all MPR views."""
@@ -2976,6 +3083,7 @@ class MprPanelWidget(QWidget):
         if plane_type == "all":
             self.reset_rotation()
             return
+        eff_draft = bool(draft and self.adaptive_quality)
         self._rot_coalesce_timer.stop()
         self._rot_refine_timer.stop()
         self._pending_rot = None
@@ -2987,7 +3095,7 @@ class MprPanelWidget(QWidget):
         elif plane_type == PLANE_SAGITTAL:
             self.rot_x = angle
 
-        self._apply_rotation_around_cursor(self._compute_rotation_matrix(), draft=draft)
+        self._apply_rotation_around_cursor(self._compute_rotation_matrix(), draft=eff_draft)
 
     def reset_rotation(self) -> None:
         self._rot_coalesce_timer.stop()
@@ -3271,7 +3379,7 @@ class MprPanelWidget(QWidget):
                 v.update()
 
         self._pending_nav = (kind, source_view, self.cur_x, self.cur_y, self.cur_z, fc)
-        need_refine = (kind != "pan" and source_view._is_rotated())
+        need_refine = bool(self.adaptive_quality and source_view._is_rotated())
         if need_refine:
             self._nav_refine_timer.start()
         else:
@@ -3301,11 +3409,15 @@ class MprPanelWidget(QWidget):
         if pending is None:
             return
         source_view = pending[1]
-        use_draft = bool(pending[0] == "pan" or source_view._is_rotated())
+        use_draft = bool(self.adaptive_quality and (pending[0] == "pan" or source_view._is_rotated()))
         self._interactive_draft = use_draft
+        t0 = time.perf_counter()
         try:
             self._apply_nav_payload(pending, draft=use_draft)
-            self._last_nav_render_ts = time.perf_counter()
+            now = time.perf_counter()
+            self._last_nav_render_ts = now
+            if use_draft and source_view._is_rotated():
+                self._record_draft_frame_timing((now - t0) * 1000.0)
         finally:
             self._interactive_draft = False
 
@@ -3313,6 +3425,8 @@ class MprPanelWidget(QWidget):
         pending = self._pending_nav
         self._stop_nav_timers()
         self._interactive_draft = False
+        self._fast_motion_active = False
+        self._apply_adaptive_profile()
         if pending is not None:
             self._apply_nav_payload(pending, draft=False)
         self.refine_draft_views()
@@ -3320,6 +3434,8 @@ class MprPanelWidget(QWidget):
         self.navigation_refined.emit()
 
     def on_subview_pan_ended(self) -> None:
+        self._fast_motion_active = False
+        self._apply_adaptive_profile()
         for v in (self.view_axial, self.view_coronal, self.view_sagittal):
             v._is_panning = False
             v.update()
@@ -3342,6 +3458,14 @@ class MprPanelWidget(QWidget):
             source_view = self.view_coronal
         else:
             source_view = self.view_sagittal
+
+        if self.adaptive_quality:
+            now = time.perf_counter()
+            dt = max(0.016, now - self._last_pan_event_ts) if self._last_pan_event_ts > 0.0 else 0.05
+            dist_px = math.hypot(dx, dy)
+            self._fast_motion_active = (dist_px >= 12.0 or (dist_px / dt) >= 280.0)
+            self._last_pan_event_ts = now
+            self._apply_adaptive_profile()
 
         sc = max(1e-6, float(source_view._compute_scale()))
         dx_mm = dx / sc
@@ -3372,10 +3496,15 @@ class MprPanelWidget(QWidget):
         if pending is None:
             return
         plane_type, angle = pending
-        self._interactive_draft = True
+        use_draft = bool(self.adaptive_quality)
+        self._interactive_draft = use_draft
+        t0 = time.perf_counter()
         try:
-            self._apply_rotation_around_cursor(self._compute_rotation_matrix(), draft=True)
-            self._last_rot_render_ts = time.perf_counter()
+            self._apply_rotation_around_cursor(self._compute_rotation_matrix(), draft=use_draft)
+            now = time.perf_counter()
+            self._last_rot_render_ts = now
+            if use_draft:
+                self._record_draft_frame_timing((now - t0) * 1000.0)
             self.rotation_changed.emit(plane_type, angle)
         finally:
             self._interactive_draft = False
@@ -3393,12 +3522,21 @@ class MprPanelWidget(QWidget):
             else (self.rot_y if plane_type == PLANE_CORONAL else self.rot_x)
         )
         self._interactive_draft = False
+        self._fast_motion_active = False
+        self._apply_adaptive_profile()
         self._apply_rotation_around_cursor(self._compute_rotation_matrix(), draft=False)
         self._last_rot_render_ts = time.perf_counter()
         self.rotation_changed.emit(plane_type, angle)
 
     def _on_subview_rotation_finished(self, plane_type: str) -> None:
-        self._refine_rotation(plane_type)
+        self._fast_motion_active = False
+        self._last_rot_event_angle = None
+        self._apply_adaptive_profile()
+        if self._pending_rot is not None or any(
+            getattr(v, "_slice_is_draft", False)
+            for v in (self.view_axial, self.view_coronal, self.view_sagittal)
+        ):
+            self._refine_rotation(plane_type)
 
     def _on_subview_rotation_changed(self, plane_type: str, angle: float) -> None:
         sender_view = self.sender()
@@ -3413,13 +3551,20 @@ class MprPanelWidget(QWidget):
             self.rot_x = angle
 
         if is_drag or is_wheel:
-            self._pending_rot = (plane_type, angle)
-            if is_drag:
-                self._rot_refine_timer.stop()
-            else:
-                self._rot_refine_timer.start()
-
             now = time.perf_counter()
+            if self.adaptive_quality:
+                dt = max(0.016, now - self._last_rot_event_ts) if self._last_rot_event_ts > 0.0 else 0.05
+                prev_ang = self._last_rot_event_angle
+                d_ang = ((angle - prev_ang + 180.0) % 360.0 - 180.0) if prev_ang is not None else 0.0
+                self._fast_motion_active = (abs(d_ang) >= 2.5 or (abs(d_ang) / dt) >= 45.0)
+                self._last_rot_event_ts = now
+                self._last_rot_event_angle = angle
+                self._apply_adaptive_profile()
+                self._rot_refine_timer.start()
+            else:
+                self._rot_refine_timer.stop()
+
+            self._pending_rot = (plane_type, angle)
             if (now - self._last_rot_render_ts) >= 0.016 and not self._rot_coalesce_timer.isActive():
                 self._flush_coalesced_rotation()
             elif not self._rot_coalesce_timer.isActive():

@@ -102,6 +102,7 @@ class SettingsDialog(QDialog):
             'mpr_fullscreen_on_open': 'True',
             'viewer_smooth_rendering': 'True',
             'mpr_isotropic_sampling': 'True',
+            'mpr_adaptive_quality': 'True',
             'interface_lang': 'en',
             'log_lang': 'en'
         }
@@ -504,6 +505,8 @@ class SettingsDialog(QDialog):
             self.viewer_smooth_rendering_cb.toggled.connect(self.on_setting_changed)
         if hasattr(self, 'mpr_isotropic_cb'):
             self.mpr_isotropic_cb.toggled.connect(self.on_setting_changed)
+        if hasattr(self, 'mpr_adaptive_quality_cb'):
+            self.mpr_adaptive_quality_cb.toggled.connect(self.on_setting_changed)
 
     def on_highlighting_toggled(self, checked):
         self.highlight_new_cb.blockSignals(True)
@@ -584,6 +587,8 @@ class SettingsDialog(QDialog):
             self.config['viewer_smooth_rendering'] = 'True' if self.viewer_smooth_rendering_cb.isChecked() else 'False'
         if hasattr(self, 'mpr_isotropic_cb'):
             self.config['mpr_isotropic_sampling'] = 'True' if self.mpr_isotropic_cb.isChecked() else 'False'
+        if hasattr(self, 'mpr_adaptive_quality_cb'):
+            self.config['mpr_adaptive_quality'] = 'True' if self.mpr_adaptive_quality_cb.isChecked() else 'False'
         self.config['archive_enabled'] = 'True' if self.archive_enabled_cb.isChecked() else 'False'
         self.config['archive_days'] = self.archive_days_spin.value()
         self.config['archive_cleanup_enabled'] = 'True' if self.archive_cleanup_enabled_cb.isChecked() else 'False'

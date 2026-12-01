@@ -63,6 +63,14 @@ def build_postprocessing_tab(dialog):
     dialog.lbl_mpr_isotropic = QLabel()
     postproc_form.addRow(dialog.lbl_mpr_isotropic, dialog.mpr_isotropic_cb)
 
+    # Adaptive quality during interactive MPR rotation / pan
+    dialog.mpr_adaptive_quality_cb = ToggleSwitch()
+    dialog.mpr_adaptive_quality_cb.setChecked(
+        str(dialog.config.get('mpr_adaptive_quality', 'True')).lower() == 'true'
+    )
+    dialog.lbl_mpr_adaptive_quality = QLabel()
+    postproc_form.addRow(dialog.lbl_mpr_adaptive_quality, dialog.mpr_adaptive_quality_cb)
+
     postproc_layout.addLayout(postproc_form)
     postproc_layout.addStretch()
 
@@ -89,3 +97,7 @@ def retranslate_postprocessing_tab(dialog):
     dialog.lbl_mpr_isotropic.setText(tr_ui("settings_mpr_isotropic"))
     dialog.lbl_mpr_isotropic.setToolTip(tr_ui("tooltip_mpr_isotropic"))
     dialog.mpr_isotropic_cb.setToolTip(tr_ui("tooltip_mpr_isotropic"))
+
+    dialog.lbl_mpr_adaptive_quality.setText(tr_ui("settings_mpr_adaptive_quality"))
+    dialog.lbl_mpr_adaptive_quality.setToolTip(tr_ui("tooltip_mpr_adaptive_quality"))
+    dialog.mpr_adaptive_quality_cb.setToolTip(tr_ui("tooltip_mpr_adaptive_quality"))

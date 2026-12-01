@@ -392,6 +392,8 @@
   "tooltip_viewer_smooth_rendering": "Enable bilinear smoothing (SmoothPixmapTransform) when scaling slices in 2D and MPR to eliminate pixel staircasing",
   "settings_mpr_isotropic": "Isotropic Coronal/Sagittal MPR:",
   "tooltip_mpr_isotropic": "Resample Z step to XY resolution via 3D cubic B-spline in Coronal and Sagittal views for smooth bone/organ contours",
+  "settings_mpr_adaptive_quality": "Adaptive quality during MPR motion:",
+  "tooltip_mpr_adaptive_quality": "Automatically balance sharpness and framerate during MPR rotation and panning (when disabled, full quality is always rendered)",
   "viewer_algo_save_disk": "Save series to disk",
   "viewer_algo_save_disk_hint": "Otherwise stored temporarily until the viewer closes",
   "btn_cancel": "Cancel",

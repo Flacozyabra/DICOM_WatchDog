@@ -111,7 +111,8 @@ class DicomViewerPanel(QWidget):
         cfg = getattr(self.parent_app, "config", {}) or {}
         smooth_on = str(cfg.get("viewer_smooth_rendering", "True")).lower() == "true"
         mpr_iso_on = str(cfg.get("mpr_isotropic_sampling", "True")).lower() == "true"
-        self.set_render_settings(smooth_on, mpr_iso_on)
+        mpr_adaptive_on = str(cfg.get("mpr_adaptive_quality", "True")).lower() == "true"
+        self.set_render_settings(smooth_on, mpr_iso_on, mpr_adaptive_on)
 
     def _get_default_zoom(self) -> float:
         cfg = getattr(self.parent_app, "config", {}) or {}
@@ -2333,10 +2334,16 @@ class DicomViewerPanel(QWidget):
         if not self.postprocessing_enabled and getattr(self, "view_mode", "original") != "original":
             self.set_view_mode("original")
 
-    def set_render_settings(self, smooth_rendering: bool, mpr_isotropic: bool) -> None:
-        """Apply smooth pixmap scaling and isotropic MPR Z-resampling to all viewports."""
+    def set_render_settings(
+        self,
+        smooth_rendering: bool,
+        mpr_isotropic: bool,
+        mpr_adaptive_quality: bool = True,
+    ) -> None:
+        """Apply smooth pixmap scaling, isotropic MPR resampling, and adaptive draft quality."""
         smooth_on = bool(smooth_rendering)
         iso_on = bool(mpr_isotropic)
+        adaptive_on = bool(mpr_adaptive_quality)
         for widget in (getattr(self, "viewer", None), getattr(self, "viewer_derived", None)):
             if widget is not None and hasattr(widget, "set_smooth_rendering"):
                 widget.set_smooth_rendering(smooth_on)
@@ -2346,6 +2353,8 @@ class DicomViewerPanel(QWidget):
                     mpr_panel.set_smooth_rendering(smooth_on)
                 if hasattr(mpr_panel, "set_isotropic_sampling"):
                     mpr_panel.set_isotropic_sampling(iso_on)
+                if hasattr(mpr_panel, "set_adaptive_quality"):
+                    mpr_panel.set_adaptive_quality(adaptive_on)
 
     def set_view_mode(self, mode: str) -> None:
         if mode in ("side_by_side", "processed") and not self.has_derived:
