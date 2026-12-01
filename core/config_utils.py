@@ -3,7 +3,7 @@ import sys
 import shutil
 import json
 
-VERSION = "1.9.3"
+VERSION = "1.9.4"
 
 
 def get_app_data_dir():
