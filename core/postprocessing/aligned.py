@@ -372,61 +372,319 @@ def validate_aligned_export_geometry(
     return True, ""
 
 
-def _find_primary_applicator_track(
+def _extract_slice_metal_components(
     metal_mask: np.ndarray,
-    min_track_slices: int = 10,
-    max_step_px: float = 15.0,
-) -> list[tuple[int, float, float]] | None:
-    """
-    Trace high-density 2D components top-to-bottom across Z slices as independent
-    candidate tracks and return the dominant shaft track (longest Z-span, then voxels).
-    """
+    dx: float,
+    dy: float,
+    dz: float,
+) -> tuple[np.ndarray, dict[int, list[dict]]]:
+    """Extract 2D high-density connected components per slice in physical mm."""
     z_slices = np.flatnonzero(np.any(metal_mask, axis=(1, 2)))
-    if len(z_slices) < min_track_slices:
+    slice_comps: dict[int, list[dict]] = {}
+    voxel_area_mm2 = dx * dy
+    for z in z_slices:
+        z_int = int(z)
+        lbl, num = scipy.ndimage.label(metal_mask[z_int])
+        if num == 0:
+            continue
+        comps: list[dict] = []
+        z_mm = float(z_int) * dz
+        for comp_id in range(1, num + 1):
+            pts = np.argwhere(lbl == comp_id)
+            cy, cx = pts.mean(axis=0)
+            comps.append({
+                "z": z_int,
+                "cx": float(cx),
+                "cy": float(cy),
+                "x_mm": float(cx) * dx,
+                "y_mm": float(cy) * dy,
+                "z_mm": z_mm,
+                "area_mm2": float(len(pts)) * voxel_area_mm2,
+                "vox": int(len(pts)),
+                "matched": False,
+            })
+        if comps:
+            slice_comps[z_int] = comps
+    return z_slices, slice_comps
+
+
+def _fit_track_slope_xy(
+    clean_pts: list[dict],
+    from_end: bool = True,
+    window_mm: float = 20.0,
+) -> tuple[float, float, np.ndarray] | None:
+    """Fit local linear direction (dx/dz, dy/dz) over a physical Z window."""
+    if len(clean_pts) < 2:
+        return None
+    anchor_z = clean_pts[-1]["z_mm"] if from_end else clean_pts[0]["z_mm"]
+    window_pts = [
+        p for p in clean_pts
+        if abs(p["z_mm"] - anchor_z) <= window_mm
+    ]
+    if len(window_pts) < 3:
+        window_pts = clean_pts[-4:] if from_end else clean_pts[:4]
+    else:
+        window_pts = window_pts[-10:] if from_end else window_pts[:10]
+
+    zs = np.array([p["z_mm"] for p in window_pts], dtype=np.float64)
+    xs = np.array([p["x_mm"] for p in window_pts], dtype=np.float64)
+    ys = np.array([p["y_mm"] for p in window_pts], dtype=np.float64)
+    z0 = float(zs.mean())
+    dz_vec = zs - z0
+    denom = float(np.dot(dz_vec, dz_vec))
+    if denom < 1e-4:
+        return None
+    vx = max(-1.5, min(1.5, float(np.dot(dz_vec, xs - xs.mean()) / denom)))
+    vy = max(-1.5, min(1.5, float(np.dot(dz_vec, ys - ys.mean()) / denom)))
+    center = np.array([float(xs.mean()), float(ys.mean()), z0], dtype=np.float64)
+    return vx, vy, center
+
+
+def _predict_track_xy(
+    clean_pts: list[dict],
+    target_z_mm: float,
+    from_end: bool = True,
+) -> tuple[float, float]:
+    """Predict (x_mm, y_mm) at target_z_mm by tangent extrapolation from clean points."""
+    fit = _fit_track_slope_xy(clean_pts, from_end=from_end)
+    if fit is None:
+        anchor = clean_pts[-1] if from_end else clean_pts[0]
+        return float(anchor["x_mm"]), float(anchor["y_mm"])
+    vx, vy, center = fit
+    dz_step = float(target_z_mm - center[2])
+    return float(center[0] + vx * dz_step), float(center[1] + vy * dz_step)
+
+
+def _merge_collinear_segments(
+    tracks: list[dict],
+    max_gap_mm: float = 45.0,
+    max_residual_mm: float = 4.5,
+) -> None:
+    """Re-link collinear upper/lower tandem segments separated by a shield, collar, or marker gap."""
+    merged = True
+    while merged:
+        merged = False
+        tracks.sort(key=lambda t: t["z_top_mm"] - t["clean"][-1]["z_mm"], reverse=True)
+        for i, hi in enumerate(tracks):
+            if len(hi["clean"]) < 2:
+                continue
+            hi_bot_z = hi["clean"][-1]["z_mm"]
+            for j, lo in enumerate(tracks):
+                if i == j or len(lo["clean"]) < 2:
+                    continue
+                lo_top_z = lo["clean"][0]["z_mm"]
+                gap = hi_bot_z - lo_top_z
+                if gap <= 0.0 or gap > max_gap_mm:
+                    continue
+                px_hi, py_hi = _predict_track_xy(hi["clean"], lo_top_z, from_end=True)
+                if math.hypot(lo["clean"][0]["x_mm"] - px_hi, lo["clean"][0]["y_mm"] - py_hi) > max_residual_mm:
+                    continue
+                # Also verify bottom segment extrapolates smoothly back into upper segment if >= 3 pts
+                if len(lo["clean"]) >= 3:
+                    px_lo, py_lo = _predict_track_xy(lo["clean"], hi_bot_z, from_end=False)
+                    if math.hypot(hi["clean"][-1]["x_mm"] - px_lo, hi["clean"][-1]["y_mm"] - py_lo) > max_residual_mm * 1.35:
+                        continue
+                hi["clean"].extend(lo["clean"])
+                hi["all"].extend(lo["all"])
+                hi["bridged_zs"].extend(lo["bridged_zs"])
+                tracks.pop(j)
+                merged = True
+                break
+            if merged:
+                break
+
+
+def _select_central_applicator_track(
+    metal_mask: np.ndarray,
+    spacing: tuple[float, float, float],
+    min_span_mm: float = 30.0,
+    max_gap_mm: float = 22.0,
+) -> tuple[dict, dict[int, list[dict]]] | None:
+    """
+    Trace slender high-density tubular tracks top-to-bottom using tangent prediction and
+    merge bridging, then select the central intrauterine applicator (tandem/metrostat).
+    """
+    dy, dx, dz = float(spacing[0]), float(spacing[1]), float(spacing[2])
+    _, rows, cols = metal_mask.shape
+    z_slices, slice_comps = _extract_slice_metal_components(metal_mask, dx, dy, dz)
+    if len(z_slices) < 4:
         return None
 
     tracks: list[dict] = []
+    min_vox_dim = max(0.25, min(dx, dy))
+    pred_rad_px = max(2, int(math.ceil(3.5 / min_vox_dim)))
+
     for z in range(int(z_slices.max()), int(z_slices.min()) - 1, -1):
-        sl = metal_mask[z]
-        if not np.any(sl):
-            continue
-        lbl, num = scipy.ndimage.label(sl)
-        if num == 0:
-            continue
+        comps = slice_comps.get(z, [])
+        z_mm = float(z) * dz
 
-        comps = []
-        for comp_id in range(1, num + 1):
-            comp_pts = np.argwhere(lbl == comp_id)
-            cy, cx = comp_pts.mean(axis=0)
-            comps.append((float(cy), float(cx), int(len(comp_pts))))
+        for tr in sorted(
+            tracks,
+            key=lambda t: (t["z_top_mm"] - t["clean"][-1]["z_mm"], len(t["clean"])),
+            reverse=True,
+        ):
+            if (tr["last_z_mm"] - z_mm) > max_gap_mm:
+                continue
 
-        used: set[int] = set()
-        for tr in sorted(tracks, key=lambda t: len(t["pts"]), reverse=True):
-            py, px = tr["prev"]
-            best_idx = -1
-            best_dist = max_step_px
-            for ci, (cy, cx, _area) in enumerate(comps):
-                if ci in used:
+            med_area = float(np.median([p["area_mm2"] for p in tr["clean"]]))
+            # Allow natural modest caliber changes while rejecting ovoid/ring merges
+            clean_area_cap = max(55.0, 2.4 * med_area)
+            px_mm, py_mm = _predict_track_xy(tr["clean"], z_mm, from_end=True)
+            gap_mm = tr["clean"][-1]["z_mm"] - z_mm
+            has_tangent = len(tr["clean"]) >= 3
+            tol_mm = min(10.0, (4.0 if has_tangent else 6.0) + 0.25 * gap_mm)
+
+            best_clean = None
+            best_d = tol_mm
+            for comp in comps:
+                if comp["matched"] or comp["area_mm2"] > clean_area_cap:
                     continue
-                d = math.hypot(cy - py, cx - px)
-                if d < best_dist:
-                    best_dist = d
-                    best_idx = ci
-            if best_idx >= 0:
-                cy, cx, area = comps[best_idx]
-                tr["pts"].append((z, cy, cx))
-                tr["prev"] = (cy, cx)
-                tr["voxels"] += area
-                used.add(best_idx)
+                d = math.hypot(comp["x_mm"] - px_mm, comp["y_mm"] - py_mm)
+                if d < best_d:
+                    best_d = d
+                    best_clean = comp
 
-        for ci, (cy, cx, area) in enumerate(comps):
-            if ci not in used:
-                tracks.append({"pts": [(z, cy, cx)], "prev": (cy, cx), "voxels": area})
+            # Check if high-density metal covers predicted continuation (e.g. clamp/ring merge)
+            ix = int(round(px_mm / dx))
+            iy = int(round(py_mm / dy))
+            y0, y1 = max(0, iy - pred_rad_px), min(rows, iy + pred_rad_px + 1)
+            x0, x1 = max(0, ix - pred_rad_px), min(cols, ix + pred_rad_px + 1)
+            has_metal_at_pred = bool(y1 > y0 and x1 > x0 and np.any(metal_mask[z, y0:y1, x0:x1]))
 
-    valid = [t for t in tracks if len(t["pts"]) >= min_track_slices]
+            if best_clean is not None and (best_d <= 4.5 or not has_metal_at_pred):
+                best_clean["matched"] = True
+                tr["clean"].append(best_clean)
+                tr["all"].append(best_clean)
+                tr["last_z_mm"] = z_mm
+                continue
+
+            if has_metal_at_pred:
+                tr["last_z_mm"] = z_mm
+                tr["bridged_zs"].append(z)
+                for comp in comps:
+                    if not comp["matched"] and math.hypot(comp["x_mm"] - px_mm, comp["y_mm"] - py_mm) <= 3.5:
+                        comp["matched"] = True
+                        tr["all"].append(comp)
+
+        # Spawn new tracks only from reasonably slender hardware (skip massive joint prostheses)
+        for comp in comps:
+            if not comp["matched"] and comp["area_mm2"] <= 120.0:
+                comp["matched"] = True
+                tracks.append({
+                    "clean": [comp],
+                    "all": [comp],
+                    "bridged_zs": [],
+                    "z_top_mm": z_mm,
+                    "last_z_mm": z_mm,
+                })
+
+    _merge_collinear_segments(tracks)
+
+    valid: list[tuple[dict, float, float, float]] = []
+    for tr in tracks:
+        all_pts = tr["all"]
+        span_mm = float(all_pts[0]["z_mm"] - all_pts[-1]["z_mm"])
+        med_area = float(np.median([p["area_mm2"] for p in tr["clean"]]))
+        if span_mm >= min_span_mm and len(tr["clean"]) >= 4 and med_area <= 150.0:
+            valid.append((tr, span_mm, float(all_pts[0]["z_mm"]), med_area))
+
     if not valid:
         return None
-    return max(valid, key=lambda t: (len(t["pts"]), t["voxels"]))["pts"]
+
+    # Central intrauterine tandem rises highest cranially above lateral ovoids/rings
+    max_top_mm = max(item[2] for item in valid)
+    upper_cands = [item for item in valid if item[2] >= max_top_mm - 12.0]
+
+    # When multiple parallel tracks reach nearly the same cranial height, prefer the central one
+    if len(upper_cands) > 1 and len(valid) >= 3:
+        all_cx = float(np.median([float(np.mean([p["x_mm"] for p in item[0]["clean"]])) for item in valid]))
+        all_cy = float(np.median([float(np.mean([p["y_mm"] for p in item[0]["clean"]])) for item in valid]))
+
+        def _cand_key(item: tuple[dict, float, float, float]) -> tuple[float, float, float, int]:
+            tr, span_mm, _, med_area = item
+            mx = float(np.mean([p["x_mm"] for p in tr["clean"]]))
+            my = float(np.mean([p["y_mm"] for p in tr["clean"]]))
+            dist_center = math.hypot(mx - all_cx, my - all_cy)
+            return (round(span_mm, 1), -dist_center, -med_area, len(tr["clean"]))
+
+        best_tr = max(upper_cands, key=_cand_key)[0]
+    else:
+        best_tr = max(
+            upper_cands,
+            key=lambda item: (item[1], -item[3], len(item[0]["clean"])),
+        )[0]
+
+    return best_tr, slice_comps
+
+
+def _estimate_ovoid_plane_angle(
+    slice_comps: dict[int, list[dict]],
+    mean_shaft: np.ndarray,
+    v_shaft: np.ndarray,
+    A: np.ndarray,
+    max_ovoid_z: int,
+    dz: float,
+) -> float | None:
+    """
+    Estimate transverse axial rotation (rot_z in radians) from symmetric bilateral
+    colpostat/ovoid pairs flanking the central tandem shaft.
+    """
+    ovoid_angles: list[float] = []
+    vz = float(v_shaft[2])
+    if abs(vz) < 1e-6:
+        return None
+
+    for z_idx in range(0, max_ovoid_z + 1):
+        comps = slice_comps.get(z_idx)
+        if not comps or len(comps) < 2:
+            continue
+        t_z = (float(z_idx) * dz - float(mean_shaft[2])) / vz
+        tandem_ref = mean_shaft + t_z * v_shaft
+
+        cands: list[tuple[float, float, float]] = []
+        for comp in comps:
+            if comp["area_mm2"] > 120.0:
+                continue
+            p_mm = np.array([comp["x_mm"], comp["y_mm"], comp["z_mm"]], dtype=np.float64)
+            q_pt = (p_mm - tandem_ref) @ A
+            u_c, v_c = float(q_pt[0]), float(q_pt[1])
+            rad = math.hypot(u_c, v_c)
+            if 6.0 <= rad <= 42.0:
+                cands.append((u_c, v_c, rad))
+
+        # Fragmented annular ring slices produce >3 blobs around the center; skip them
+        if len(cands) < 2 or len(cands) > 3:
+            continue
+
+        best_span = 0.0
+        best_pair = None
+        for i in range(len(cands)):
+            ui, vi, ri = cands[i]
+            for j in range(i + 1, len(cands)):
+                uj, vj, rj = cands[j]
+                cos_ang = (ui * uj + vi * vj) / (ri * rj)
+                if cos_ang > -0.25:
+                    continue
+                if min(ri, rj) / max(ri, rj) < 0.45:
+                    continue
+                span = math.hypot(uj - ui, vj - vi)
+                if span > best_span:
+                    best_span = span
+                    best_pair = ((ui, vi), (uj, vj))
+
+        if best_pair is not None and best_span >= 12.0:
+            (u0, v0), (u1, v1) = best_pair
+            du, dv = u1 - u0, v1 - v0
+            if du < 0.0 or (abs(du) < 1e-4 and dv > 0.0):
+                du, dv = -du, -dv
+            ovoid_angles.append(math.atan2(-dv, du))
+
+    if len(ovoid_angles) < 4:
+        return None
+    rads = np.array(ovoid_angles, dtype=np.float64)
+    s2 = float(np.median(np.sin(2.0 * rads)))
+    c2 = float(np.median(np.cos(2.0 * rads)))
+    return 0.5 * math.atan2(s2, c2)
 
 
 def detect_applicator_orientation(
@@ -443,30 +701,42 @@ def detect_applicator_orientation(
     dy, dx, dz = float(spacing[0]), float(spacing[1]), float(spacing[2])
     n_z, rows, cols = vol.shape
 
-    metal_mask = None
-    track = None
-    for thresh in (2000.0, 1500.0):
+    selected = None
+    for thresh in (2000.0, 1850.0):
         cand_mask = vol > thresh
-        if int(np.sum(cand_mask)) < 50:
+        if int(np.sum(cand_mask)) < 20:
             continue
-        cand_track = _find_primary_applicator_track(cand_mask)
-        if cand_track is not None:
-            metal_mask = cand_mask
-            track = cand_track
+        cand = _select_central_applicator_track(cand_mask, spacing)
+        if cand is not None:
+            selected = cand
             break
 
-    if track is None or metal_mask is None:
+    if selected is None:
         return None
 
-    track_arr = np.array(track)
-    pts_mm = np.column_stack([track_arr[:, 2] * dx, track_arr[:, 1] * dy, track_arr[:, 0] * dz])
+    best_tr, slice_comps = selected
+    clean_pts = best_tr["clean"]
+    all_pts = best_tr["all"]
 
-    n_pts = len(track_arr)
-    split_idx = max(5, int(n_pts * 0.4))
-    tip_pts = pts_mm[:split_idx]
-    shaft_pts = pts_mm[split_idx:]
-    if len(shaft_pts) < 5:
-        shaft_pts = pts_mm
+    pts_clean_mm = np.array(
+        [[p["x_mm"], p["y_mm"], p["z_mm"]] for p in clean_pts],
+        dtype=np.float64,
+    )
+    pts_all_mm = np.array(
+        [[p["x_mm"], p["y_mm"], p["z_mm"]] for p in all_pts],
+        dtype=np.float64,
+    )
+
+    z_top_mm = float(pts_all_mm[0, 2])
+    z_bot_mm = float(pts_all_mm[-1, 2])
+    split_z_mm = z_bot_mm + 0.60 * (z_top_mm - z_bot_mm)
+
+    tip_pts = pts_clean_mm[pts_clean_mm[:, 2] >= split_z_mm]
+    shaft_pts = pts_clean_mm[pts_clean_mm[:, 2] <= split_z_mm]
+    if len(tip_pts) < 3:
+        tip_pts = pts_clean_mm[:max(2, len(pts_clean_mm) // 3)]
+    if len(shaft_pts) < 3:
+        shaft_pts = pts_clean_mm
 
     mean_shaft = np.mean(shaft_pts, axis=0)
     cov = np.cov(shaft_pts - mean_shaft, rowvar=False)
@@ -482,10 +752,8 @@ def detect_applicator_orientation(
     else:
         rot_y = 0.0
 
-    pivot_z_idx = min(len(track_arr) - 1, split_idx)
-    raw_pivot_mm = pts_mm[pivot_z_idx]
-    proj_t = float(np.dot(raw_pivot_mm - mean_shaft, v_shaft))
-    pivot_pt_mm = mean_shaft + proj_t * v_shaft
+    t_piv = (split_z_mm - float(mean_shaft[2])) / max(1e-6, float(v_shaft[2]))
+    pivot_pt_mm = mean_shaft + t_piv * v_shaft
     pivot_fx = float(np.clip(pivot_pt_mm[0] / dx, 0.0, float(cols - 1)))
     pivot_fy = float(np.clip(pivot_pt_mm[1] / dy, 0.0, float(rows - 1)))
     pivot_fz = float(np.clip(pivot_pt_mm[2] / dz, 0.0, float(n_z - 1)))
@@ -499,62 +767,17 @@ def detect_applicator_orientation(
     Ry = np.array([[math.cos(ry), 0, math.sin(ry)], [0, 1, 0], [-math.sin(ry), 0, math.cos(ry)]])
     A = Ry @ Rx
 
-    ovoid_angles = []
-    max_ovoid_z = min(n_z - 1, cur_z + 2)
-    for z_idx in range(0, max_ovoid_z + 1):
-        sl_mask = metal_mask[z_idx]
-        if not np.any(sl_mask):
-            continue
-        lbl, num_comp = scipy.ndimage.label(sl_mask)
-        if num_comp < 2:
-            continue
-        local_uv = []
-        for comp_id in range(1, num_comp + 1):
-            comp_pts = np.argwhere(lbl == comp_id)
-            if len(comp_pts) < 3:
-                continue
-            cy_c, cx_c = comp_pts.mean(axis=0)
-            p_mm = np.array([float(cx_c) * dx, float(cy_c) * dy, float(z_idx) * dz], dtype=np.float64)
-            q_pt = (p_mm - pivot_pt_mm) @ A
-            u_c, v_c = float(q_pt[0]), float(q_pt[1])
-            if math.hypot(u_c, v_c) <= 50.0:
-                local_uv.append((u_c, v_c))
-        if len(local_uv) < 2:
-            continue
-
-        best_span = 0.0
-        best_pair = None
-        for i in range(len(local_uv)):
-            for j in range(i + 1, len(local_uv)):
-                ui, vi = local_uv[i]
-                uj, vj = local_uv[j]
-                if math.hypot(ui, vi) < 4.0 or math.hypot(uj, vj) < 4.0:
-                    continue
-                if ui * uj + vi * vj >= 0.0:
-                    continue
-                span = math.hypot(uj - ui, vj - vi)
-                if span > best_span:
-                    best_span = span
-                    best_pair = (local_uv[i], local_uv[j])
-
-        if best_pair is not None and best_span >= 10.0:
-            (u0, v0), (u1, v1) = best_pair
-            du, dv = u1 - u0, v1 - v0
-            if du < 0.0 or (abs(du) < 1e-4 and dv > 0.0):
-                du, dv = -du, -dv
-            ovoid_angles.append(math.atan2(-dv, du))
-
-    if len(ovoid_angles) >= 3:
-        rads = np.array(ovoid_angles, dtype=np.float64)
-        s2 = float(np.median(np.sin(2.0 * rads)))
-        c2 = float(np.median(np.cos(2.0 * rads)))
-        rot_z = float(np.degrees(0.5 * math.atan2(s2, c2)))
+    max_ovoid_z = min(n_z - 1, cur_z + 3)
+    ovoid_rad = _estimate_ovoid_plane_angle(
+        slice_comps, mean_shaft, v_shaft, A, max_ovoid_z, dz
+    )
+    if ovoid_rad is not None:
+        rot_z = float(np.degrees(ovoid_rad))
     else:
-        Q_tip = (tip_pts - pivot_pt_mm) @ A
-        v_bend = np.mean(Q_tip[:, 0:2], axis=0)
+        q_tip = (tip_pts - pivot_pt_mm) @ A
+        v_bend = np.mean(q_tip[:, 0:2], axis=0)
         bend_mag = math.hypot(float(v_bend[0]), float(v_bend[1]))
-
-        if bend_mag > 0.5:
+        if bend_mag > 1.8:
             rot_z = float(np.degrees(math.atan2(float(v_bend[0]), float(v_bend[1]))))
             while rot_z > 90.0:
                 rot_z -= 180.0
