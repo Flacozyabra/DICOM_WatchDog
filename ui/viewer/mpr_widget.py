@@ -787,7 +787,7 @@ class MprSliceWidget(QWidget):
 
         self.zoom_factor = 1.0
         self.pan_offset = QPointF(0, 0)
-        self.axis_pan_offset = QPointF(0, 0)
+        self.axis_mm = [0.0, 0.0, 0.0]
         self.rotation_angle = 0.0
         self.rot_matrix = np.eye(3, dtype=np.float64)
         self.frame_origin_mm = np.zeros(3, dtype=np.float64)
@@ -981,6 +981,23 @@ class MprSliceWidget(QWidget):
             return 0, cols, False, 2, n_z, True, 1, rows
         return 1, rows, True, 2, n_z, True, 0, cols
 
+    def get_crosshair_screen_pos(
+        self,
+        w_width: float | None = None,
+        w_height: float | None = None,
+        scale: float | None = None,
+    ) -> tuple[float, float]:
+        """Return fixed screen coordinates (cx_px, cy_px) of the crosshair independent of image pan."""
+        ww = float(self.width()) if w_width is None else float(w_width)
+        wh = float(self.height()) if w_height is None else float(w_height)
+        sc = self._compute_scale() if scale is None else float(scale)
+        ax, ay, az = self.axis_mm
+        if self.plane_type == PLANE_AXIAL:
+            return ww / 2.0 + ax * sc, wh / 2.0 + ay * sc
+        if self.plane_type == PLANE_CORONAL:
+            return ww / 2.0 + ax * sc, wh / 2.0 - az * sc
+        return ww / 2.0 - ay * sc, wh / 2.0 - az * sc
+
     def _update_axis_pos(self, horizontal_y: float = None, vertical_x: float = None) -> None:
         if self.vol is None or self._target_rect.isEmpty():
             return
@@ -1007,13 +1024,24 @@ class MprSliceWidget(QWidget):
         new_y = int(round(new_float[1]))
         new_z = int(round(new_float[2]))
         parent_panel = self.parent()
-        if moved_axes and hasattr(parent_panel, "_sync_axis_pan_axes"):
-            parent_panel._sync_axis_pan_axes(moved_axes)
+        if moved_axes and hasattr(parent_panel, "_sync_axis_mm_from_cursor_axes"):
+            parent_panel._sync_axis_mm_from_cursor_axes(moved_axes, float_cur=new_float)
         elif moved_axes:
+            sc = max(1e-6, self._compute_scale())
+            ww = float(self.width())
+            wh = float(self.height())
             if vertical_x is not None:
-                self.axis_pan_offset.setX(self.pan_offset.x())
+                vx = max(draw_x, min(draw_x + draw_w, float(vertical_x)))
+                if h_idx == 0:
+                    self.axis_mm[0] = (vx - ww / 2.0) / sc
+                elif h_idx == 1:
+                    self.axis_mm[1] = (ww / 2.0 - vx) / sc
             if horizontal_y is not None:
-                self.axis_pan_offset.setY(self.pan_offset.y())
+                hy = max(draw_y, min(draw_y + draw_h, float(horizontal_y)))
+                if v_idx == 1:
+                    self.axis_mm[1] = (hy - wh / 2.0) / sc
+                elif v_idx == 2:
+                    self.axis_mm[2] = (wh / 2.0 - hy) / sc
         self.set_cursor(new_x, new_y, new_z, float_cur=new_float)
         self.cursor_moved.emit(new_x, new_y, new_z)
 
@@ -1792,17 +1820,11 @@ class MprSliceWidget(QWidget):
         scale = self._compute_scale()
         draw_w = phys_w * scale
         draw_h = phys_h * scale
-        base_x = (w_width - draw_w) / 2.0
-        base_y = (w_height - draw_h) / 2.0
-        draw_x = base_x + self.pan_offset.x()
-        draw_y = base_y + self.pan_offset.y()
+        draw_x = (w_width - draw_w) / 2.0 + self.pan_offset.x()
+        draw_y = (w_height - draw_h) / 2.0 + self.pan_offset.y()
         self._target_rect = QRectF(draw_x, draw_y, draw_w, draw_h)
 
-        # Keep crosshairs decoupled from pan_offset so axes never drift with image pan
-        axis_x0 = base_x + self.axis_pan_offset.x()
-        axis_y0 = base_y + self.axis_pan_offset.y()
-
-        # Crosshair calculations
+        # Crosshair calculations (screen-fixed axes; pan shifts the volume underneath them)
         n_z, rows, cols = self.vol.shape
         pen_horiz = QPen()
         pen_horiz.setWidth(1)
@@ -1812,38 +1834,17 @@ class MprSliceWidget(QWidget):
         pen_vert.setWidth(1)
         pen_vert.setStyle(PEN_DASH)
 
-        if hasattr(self, "_float_cur") and self._float_cur is not None:
-            fx_val = float(self._float_cur[0])
-            fy_val = float(self._float_cur[1])
-            fz_val = float(self._float_cur[2])
-        else:
-            fx_val = float(self.cur_x)
-            fy_val = float(self.cur_y)
-            fz_val = float(self.cur_z)
-
         if self.plane_type == PLANE_AXIAL:
             pen_horiz.setColor(COLOR_CORONAL)
             pen_vert.setColor(COLOR_SAGITTAL)
-            cx_img = fx_val / max(1.0, float(cols - 1))
-            cy_img = fy_val / max(1.0, float(rows - 1))
-            cx_px = axis_x0 + cx_img * draw_w
-            cy_px = axis_y0 + cy_img * draw_h
-
         elif self.plane_type == PLANE_CORONAL:
             pen_horiz.setColor(COLOR_AXIAL)
             pen_vert.setColor(COLOR_SAGITTAL)
-            cx_img = fx_val / max(1.0, float(cols - 1))
-            cy_img = ((n_z - 1.0) - fz_val) / max(1.0, float(n_z - 1))
-            cx_px = axis_x0 + cx_img * draw_w
-            cy_px = axis_y0 + cy_img * draw_h
-
         else: # PLANE_SAGITTAL
             pen_horiz.setColor(COLOR_AXIAL)
             pen_vert.setColor(COLOR_CORONAL)
-            cx_img = ((rows - 1.0) - fy_val) / max(1.0, float(rows - 1))
-            cy_img = ((n_z - 1.0) - fz_val) / max(1.0, float(n_z - 1))
-            cx_px = axis_x0 + cx_img * draw_w
-            cy_px = axis_y0 + cy_img * draw_h
+
+        cx_px, cy_px = self.get_crosshair_screen_pos(w_width, w_height, scale)
 
         self._last_pivot = QPointF(cx_px, cy_px)
 
@@ -2106,8 +2107,8 @@ class MprSliceWidget(QWidget):
             dx_pan = float(delta.x())
             dy_pan = float(delta.y())
 
-            # Keep anatomical crosshair coordinates fixed during pan (Eclipse-style linked pan):
-            # only viewport pan_offset moves while axes remain anchored to the anatomy.
+            # Keep visual crosshairs fixed on screen while linked pan shifts CT slices underneath;
+            # MprPanelWidget._on_subview_pan_delta recomputes orthogonal slices from crosshair pos.
             self.pan_offset = self.pan_offset + QPointF(dx_pan, dy_pan)
             self.pan_changed.emit(self.pan_offset)
             self.pan_delta_requested.emit(self.plane_type, dx_pan, dy_pan)
@@ -2283,6 +2284,8 @@ class MprSliceWidget(QWidget):
         new_z = int(round(new_float[2]))
 
         parent_panel = self.parent()
+        if hasattr(parent_panel, "_sync_axis_mm_from_cursor_axes"):
+            parent_panel._sync_axis_mm_from_cursor_axes((n_idx,), float_cur=new_float)
         if hasattr(parent_panel, "_schedule_nav_update"):
             parent_panel._schedule_nav_update("wheel", self, new_x, new_y, new_z, new_float)
             self.slice_scrolled.emit(new_x, new_y, new_z)
@@ -2373,9 +2376,7 @@ class MprPanelWidget(QWidget):
         self.pan_x = 0.0
         self.pan_y = 0.0
         self.pan_z = 0.0
-        self.axis_pan_x = 0.0
-        self.axis_pan_y = 0.0
-        self.axis_pan_z = 0.0
+        self.axis_mm = [0.0, 0.0, 0.0]
         self.rot_x = 0.0
         self.rot_y = 0.0
         self.rot_z = 0.0
@@ -2505,10 +2506,7 @@ class MprPanelWidget(QWidget):
         self.pan_x = 0.0
         self.pan_y = 0.0
         self.pan_z = 0.0
-        self.axis_pan_x = 0.0
-        self.axis_pan_y = 0.0
-        self.axis_pan_z = 0.0
-        self._apply_axis_pan_to_views()
+        self.axis_mm = [0.0, 0.0, 0.0]
         self._rot_coalesce_timer.stop()
         self._rot_refine_timer.stop()
         self._pending_rot = None
@@ -2535,6 +2533,8 @@ class MprPanelWidget(QWidget):
             self.cur_y = rows // 2
             self.cur_z = (n_z // 2) if initial_z is None else max(0, min(n_z - 1, initial_z))
             self._float_cur = [float(self.cur_x), float(self.cur_y), float(self.cur_z)]
+
+        self._sync_axis_mm_from_cursor_axes((0, 1, 2), float_cur=self._float_cur)
 
         for v in (self.view_axial, self.view_coronal, self.view_sagittal):
             v._ruler_norm_pts = None
@@ -2821,31 +2821,78 @@ class MprPanelWidget(QWidget):
         # Sagittal horizontal axis maps Posterior-left / Anterior-right (inverted relative to Axial Y)
         self.view_sagittal.set_pan(QPointF(-self.pan_y, self.pan_z))
 
-    def _apply_axis_pan_to_views(self) -> None:
-        self.view_axial.axis_pan_offset = QPointF(self.axis_pan_x, self.axis_pan_y)
-        self.view_coronal.axis_pan_offset = QPointF(self.axis_pan_x, self.axis_pan_z)
-        self.view_sagittal.axis_pan_offset = QPointF(-self.axis_pan_y, self.axis_pan_z)
+    def _get_effective_scale(self, view: MprSliceWidget | None = None) -> float:
+        scale = self.get_unified_scale()
+        if scale <= 0.0 and view is not None:
+            scale = view._compute_scale()
+        return max(1e-6, float(scale))
 
-    def _sync_axis_pan_axes(self, axis_indices) -> None:
+    def _apply_axis_mm_to_views(self) -> None:
+        coords = list(self.axis_mm)
+        for v in (self.view_axial, self.view_coronal, self.view_sagittal):
+            v.axis_mm = list(coords)
+
+    def _sync_axis_mm_from_cursor_axes(self, axis_indices, float_cur=None) -> None:
+        if self.vol is None:
+            return
+        n_z, rows, cols = self.vol.shape
+        dy, dx, dz = float(self.spacing[0]), float(self.spacing[1]), float(self.spacing[2])
+        fc = list(self._float_cur if float_cur is None else float_cur)
         for idx in axis_indices:
             if idx == 0:
-                self.axis_pan_x = self.pan_x
+                fx = fc[0] / max(1.0, float(cols - 1))
+                sc = self._get_effective_scale(self.view_axial)
+                self.axis_mm[0] = (fx - 0.5) * float(cols) * dx + (self.pan_x / sc if abs(self.pan_x) > 1e-9 else 0.0)
             elif idx == 1:
-                self.axis_pan_y = self.pan_y
+                fy = fc[1] / max(1.0, float(rows - 1))
+                sc = self._get_effective_scale(self.view_axial)
+                self.axis_mm[1] = (fy - 0.5) * float(rows) * dy + (self.pan_y / sc if abs(self.pan_y) > 1e-9 else 0.0)
             elif idx == 2:
-                self.axis_pan_z = self.pan_z
-        self._apply_axis_pan_to_views()
+                fz = fc[2] / max(1.0, float(n_z - 1))
+                sc = self._get_effective_scale(self.view_coronal)
+                self.axis_mm[2] = (fz - 0.5) * float(n_z) * dz - (self.pan_z / sc if abs(self.pan_z) > 1e-9 else 0.0)
+        self._apply_axis_mm_to_views()
 
-    def get_axis_pan_3d(self) -> tuple[float, float, float]:
-        return (self.axis_pan_x, self.axis_pan_y, self.axis_pan_z)
+    def get_axis_mm_3d(self) -> tuple[float, float, float]:
+        return (self.axis_mm[0], self.axis_mm[1], self.axis_mm[2])
 
-    def set_axis_pan_3d(self, ax: float, ay: float, az: float) -> None:
-        self.axis_pan_x = float(ax)
-        self.axis_pan_y = float(ay)
-        self.axis_pan_z = float(az)
-        self._apply_axis_pan_to_views()
+    def set_axis_mm_3d(self, ax: float, ay: float, az: float) -> None:
+        self.axis_mm = [float(ax), float(ay), float(az)]
+        self._apply_axis_mm_to_views()
         for v in (self.view_axial, self.view_coronal, self.view_sagittal):
             v.update()
+
+    def _recompute_cursor_from_view(self, source_view: MprSliceWidget) -> None:
+        if self.vol is None:
+            return
+        ww = float(source_view.width())
+        wh = float(source_view.height())
+        if ww <= 1.0 or wh <= 1.0:
+            return
+        sc = max(1e-6, float(source_view._compute_scale()))
+        phys_w, phys_h, _, _ = source_view._get_physical_dims()
+        draw_w = phys_w * sc
+        draw_h = phys_h * sc
+        draw_x = (ww - draw_w) / 2.0 + source_view.pan_offset.x()
+        draw_y = (wh - draw_h) / 2.0 + source_view.pan_offset.y()
+        cx_px, cy_px = source_view.get_crosshair_screen_pos(ww, wh, sc)
+
+        fx = max(0.0, min(1.0, (cx_px - draw_x) / max(1.0, draw_w)))
+        fy = max(0.0, min(1.0, (cy_px - draw_y) / max(1.0, draw_h)))
+
+        h_idx, h_dim, h_flip, v_idx, v_dim, v_flip, _, _ = source_view._get_plane_axes_spec()
+        new_float = list(getattr(self, "_float_cur", [float(self.cur_x), float(self.cur_y), float(self.cur_z)]))
+        new_float[h_idx] = ((1.0 - fx) if h_flip else fx) * float(h_dim - 1)
+        new_float[v_idx] = ((1.0 - fy) if v_flip else fy) * float(v_dim - 1)
+
+        new_x = int(round(new_float[0]))
+        new_y = int(round(new_float[1]))
+        new_z = int(round(new_float[2]))
+        source_view.cur_x = new_x
+        source_view.cur_y = new_y
+        source_view.cur_z = new_z
+        source_view._float_cur = list(new_float)
+        self._schedule_nav_update("pan", source_view, new_x, new_y, new_z, new_float)
 
     def set_pan(self, pan: QPointF) -> None:
         self.pan_x = pan.x()
@@ -2957,10 +3004,6 @@ class MprPanelWidget(QWidget):
         self.pan_y = 0.0
         self.pan_z = 0.0
         self.pan_offset = QPointF(0, 0)
-        self.axis_pan_x = 0.0
-        self.axis_pan_y = 0.0
-        self.axis_pan_z = 0.0
-        self._apply_axis_pan_to_views()
         self.view_axial.set_pan(QPointF(0, 0))
         self.view_coronal.set_pan(QPointF(0, 0))
         self.view_sagittal.set_pan(QPointF(0, 0))
@@ -2968,7 +3011,9 @@ class MprPanelWidget(QWidget):
         cx = cols // 2
         cy = rows // 2
         cz = n_z // 2
-        self.set_cursor(cx, cy, cz, float_cur=[float(cx), float(cy), float(cz)])
+        center_fc = [float(cx), float(cy), float(cz)]
+        self._sync_axis_mm_from_cursor_axes((0, 1, 2), float_cur=center_fc)
+        self.set_cursor(cx, cy, cz, float_cur=center_fc)
         self.cursor_changed.emit(cx, cy, cz)
 
     def apply_alignment(self, res: dict, *, emit_signal: bool = False) -> bool:
@@ -3009,10 +3054,7 @@ class MprPanelWidget(QWidget):
         R = self._compute_rotation_matrix()
         self._rot_matrix = R
         self._frame_origin_mm = pivot_mm - R @ pivot_mm
-        self.axis_pan_x = self.pan_x
-        self.axis_pan_y = self.pan_y
-        self.axis_pan_z = self.pan_z
-        self._apply_axis_pan_to_views()
+        self._sync_axis_mm_from_cursor_axes((0, 1, 2), float_cur=float_cur)
 
         for v in (self.view_axial, self.view_coronal, self.view_sagittal):
             a = self.rot_z if v.plane_type == PLANE_AXIAL else (self.rot_y if v.plane_type == PLANE_CORONAL else self.rot_x)
@@ -3292,16 +3334,20 @@ class MprPanelWidget(QWidget):
             self.pan_x += dx
             self.pan_y += dy
             plane_pan = QPointF(self.pan_x, self.pan_y)
+            source_view = self.view_axial
         elif plane_type == PLANE_CORONAL:
             self.pan_x += dx
             self.pan_z += dy
             plane_pan = QPointF(self.pan_x, self.pan_z)
+            source_view = self.view_coronal
         else:  # PLANE_SAGITTAL
             self.pan_y -= dx
             self.pan_z += dy
             plane_pan = QPointF(-self.pan_y, self.pan_z)
+            source_view = self.view_sagittal
 
         self._apply_pan_to_views()
+        self._recompute_cursor_from_view(source_view)
         if plane_type:
             self.plane_pan_changed.emit(plane_type, plane_pan)
         self.pan_changed.emit(QPointF(self.pan_x, self.pan_y))

@@ -2631,11 +2631,11 @@ class DicomViewerPanel(QWidget):
             self._last_mpr_orig_xy = (x, y)
             if hasattr(self, "mpr_container_derived") and (self.mpr_container_derived.isVisible() or not self.mpr_container_derived.isHidden()):
                 is_draft = bool(getattr(self.mpr_container, "_interactive_draft", False))
+                if hasattr(self.mpr_container_derived, "set_axis_mm_3d"):
+                    self.mpr_container_derived.set_axis_mm_3d(*self.mpr_container.get_axis_mm_3d())
                 if z_only_scroll:
                     self.mpr_container_derived.scroll_axial_to(z, draft=is_draft)
                 else:
-                    if hasattr(self.mpr_container_derived, "set_axis_pan_3d"):
-                        self.mpr_container_derived.set_axis_pan_3d(*self.mpr_container.get_axis_pan_3d())
                     float_cur = getattr(self.mpr_container, "_float_cur", None)
                     self.mpr_container_derived.set_cursor(x, y, z, float_cur=float_cur, draft=is_draft)
                     self._last_mpr_der_xy = (x, y)
@@ -2656,11 +2656,11 @@ class DicomViewerPanel(QWidget):
             self._last_mpr_der_xy = (x, y)
             if hasattr(self, "mpr_container") and (self.mpr_container.isVisible() or not self.mpr_container.isHidden()):
                 is_draft = bool(getattr(self.mpr_container_derived, "_interactive_draft", False))
+                if hasattr(self.mpr_container, "set_axis_mm_3d"):
+                    self.mpr_container.set_axis_mm_3d(*self.mpr_container_derived.get_axis_mm_3d())
                 if z_only_scroll:
                     self.mpr_container.scroll_axial_to(z, draft=is_draft)
                 else:
-                    if hasattr(self.mpr_container, "set_axis_pan_3d"):
-                        self.mpr_container.set_axis_pan_3d(*self.mpr_container_derived.get_axis_pan_3d())
                     float_cur = getattr(self.mpr_container_derived, "_float_cur", None)
                     self.mpr_container.set_cursor(x, y, z, float_cur=float_cur, draft=is_draft)
                     self._last_mpr_orig_xy = (x, y)
