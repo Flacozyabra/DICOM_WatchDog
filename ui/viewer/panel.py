@@ -1920,6 +1920,8 @@ class DicomViewerPanel(QWidget):
             if hasattr(self, "mpr_container_derived"):
                 self.mpr_container_derived.clear_volume()
                 self.mpr_container_derived.hide()
+            if hasattr(self, "slider"):
+                self.slider.show()
             self._apply_mpr_window_maximize(False)
             if host_win.layout() is not None:
                 host_win.layout().activate()
@@ -2606,6 +2608,10 @@ class DicomViewerPanel(QWidget):
 
             self.viewer.hide()
             self.viewer_derived.hide()
+            if hasattr(self, "lbl_slider_info"):
+                self.lbl_slider_info.hide()
+            if hasattr(self, "slider"):
+                self.slider.hide()
             self._sync_mpr_tool_states()
             if self.view_mode == "side_by_side":
                 self.mpr_container.show()
@@ -2621,6 +2627,10 @@ class DicomViewerPanel(QWidget):
                 self.mpr_container.hide()
             if hasattr(self, "mpr_container_derived"):
                 self.mpr_container_derived.hide()
+            if hasattr(self, "slider"):
+                self.slider.show()
+            if getattr(self.viewer, "bev_active", False):
+                self._update_bev_slider_label()
 
             if self.view_mode == "side_by_side":
                 self.viewer.show()
